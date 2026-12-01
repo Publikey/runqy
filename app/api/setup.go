@@ -45,7 +45,7 @@ func SetupAPI(r *gin.Engine, qwStore *queueworker.Store, qwConfigDir string, cfg
 	router_predict.GET("/:uuid", GetTaskStatus(estimator))
 	router_predict.Use(AuthorizeRoles(adminKey, workerKey, clientKey, RoleClient))
 	router_predict.POST("/add", AddTask(qwConfigDir, qwStore, estimator))
-	router_predict.POST("/add-batch", AddTaskBatch(qwConfigDir, qwStore))
+	router_predict.POST("/add-batch", AddTaskBatch(qwConfigDir, qwStore, estimator))
 
 	// ── Worker routes ──────────────────────────────────────────────────────
 	// Worker registration requires worker (or admin) key

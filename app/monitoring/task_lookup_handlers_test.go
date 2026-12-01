@@ -32,6 +32,9 @@ func newLookupEnv(t *testing.T) *lookupEnv {
 	router := mux.NewRouter()
 	router.HandleFunc("/api/tasks", newListAllTasksHandlerFunc(rdb, inspector, DefaultPayloadFormatter, DefaultResultFormatter)).Methods("GET")
 	router.HandleFunc("/api/tasks/{task_id}", newGetTaskByIDHandlerFunc(rdb, inspector, eta.New(rdb, nil), DefaultPayloadFormatter, DefaultResultFormatter)).Methods("GET")
+	router.HandleFunc("/api/queue_timings", newQueueTimingsHandlerFunc(inspector, eta.New(rdb, nil))).Methods("GET")
+	router.HandleFunc("/api/queues/{qname}/pending_tasks", newListPendingTasksHandlerFunc(rdb, inspector, DefaultPayloadFormatter)).Methods("GET")
+	router.HandleFunc("/api/queues/{qname}/active_tasks", newListActiveTasksHandlerFunc(rdb, inspector, DefaultPayloadFormatter)).Methods("GET")
 	return &lookupEnv{rdb: rdb, client: asynq.NewClientFromRedisClient(rdb), inspector: inspector, router: router}
 }
 
@@ -259,5 +262,81 @@ func TestTaskTimings(t *testing.T) {
 	}
 	if lt, _ := list.Tasks[0]["timings"].(map[string]any); lt["enqueued_at"] == nil {
 		t.Fatalf("list timings %v", list.Tasks[0]["timings"])
+	}
+}
+
+// The per-queue lists carry the timings too, and an active task run by a runqy worker
+// shows its worker and start from them.
+func TestPerQueueListsAndActiveWorkerFromTimings(t *testing.T) {
+	e := newLookupEnv(t)
+	ctx := context.Background()
+	e.enqueue(t, "video.high", "t-1")
+	e.enqueue(t, "video.high", "t-2")
+	e.rdb.HSet(ctx, "asynq:{video.high}:t:t-2", "enqueued_at_ms", time.Now().Add(-time.Minute).UnixMilli())
+
+	var list struct {
+		Tasks []map[string]any `json:"tasks"`
+	}
+	if code := e.get(t, "/api/queues/video.high/pending_tasks", &list); code != http.StatusOK || len(list.Tasks) != 2 {
+		t.Fatalf("pending list: status %d, %d tasks", code, len(list.Tasks))
+	}
+	found := false
+	for _, task := range list.Tasks {
+		if tm, _ := task["timings"].(map[string]any); task["id"] == "t-2" && tm["enqueued_at"] != nil {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no timings on t-2: %v", list.Tasks)
+	}
+
+	// t-1 is picked by a runqy worker: moved to active and stamped, as its dequeue does.
+	started := time.Now().Add(-5 * time.Second)
+	e.rdb.RPop(ctx, "asynq:{video.high}:pending")
+	e.rdb.LPush(ctx, "asynq:{video.high}:active", "t-1")
+	e.rdb.HSet(ctx, "asynq:{video.high}:t:t-1", "state", "active", "worker", "gpu-1:77", "started_at_ms", started.UnixMilli())
+
+	var got map[string]any
+	if code := e.get(t, "/api/tasks/t-1", &got); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	w, _ := got["worker"].(map[string]any)
+	if w["id"] != "gpu-1:77" || w["started"] == "" {
+		t.Fatalf("worker %v", got["worker"])
+	}
+	list.Tasks = nil
+	if code := e.get(t, "/api/queues/video.high/active_tasks", &list); code != http.StatusOK || len(list.Tasks) != 1 {
+		t.Fatalf("active list: status %d, %d tasks", code, len(list.Tasks))
+	}
+	if st, _ := list.Tasks[0]["start_time"].(string); st == "" || st == "-" {
+		t.Fatalf("active task without start: %v", list.Tasks[0])
+	}
+}
+
+func TestQueueTimingsEndpoint(t *testing.T) {
+	e := newLookupEnv(t)
+	ctx := context.Background()
+	e.enqueue(t, "video.high", "t-1")
+	e.enqueue(t, "audio.default", "t-2")
+	e.rdb.RPush(ctx, "asynq:{video.high}:waits", "4000", "8000:6000")
+	e.rdb.RPush(ctx, "asynq:{video.high}:durations", "2000")
+
+	var got struct {
+		Queues []map[string]any `json:"queues"`
+	}
+	if code := e.get(t, "/api/queue_timings", &got); code != http.StatusOK || len(got.Queues) != 2 {
+		t.Fatalf("status %d, queues %v", code, got.Queues)
+	}
+	if code := e.get(t, "/api/queue_timings?queue=video", &got); code != http.StatusOK || len(got.Queues) != 1 {
+		t.Fatalf("filtered: status %d, queues %v", code, got.Queues)
+	}
+	q := got.Queues[0]
+	wait, _ := q["wait"].(map[string]any)
+	acc, _ := q["estimate_accuracy"].(map[string]any)
+	if q["queue"] != "video.high" || wait["samples"] != float64(2) || acc["samples"] != float64(1) || acc["mean_error_seconds"] != float64(-2) {
+		t.Fatalf("timings %v", q)
+	}
+	if q["estimated_wait_reason"] != "no_workers" {
+		t.Fatalf("estimated wait reason %v", q["estimated_wait_reason"])
 	}
 }

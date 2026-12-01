@@ -161,7 +161,7 @@ func newGetTaskByIDHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspec
 				}
 			}
 		}
-		if t, err := timings.Read(ctx, rc, qname, id, info.State.String(), time.Now()); err == nil {
+		if t, err := timings.Read(ctx, rc, qname, id, info.State.String(), timings.ClockFor(rc).Now()); err == nil {
 			resp.Timings = t
 		}
 		if ttl, err := rc.TTL(ctx, key).Result(); err == nil && ttl > 0 {
@@ -174,9 +174,14 @@ func newGetTaskByIDHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspec
 				resp.QueuePosition = pos
 			}
 		}
-		if info.State == asynq.TaskStateActive {
-			// Only asynq-native servers publish their in-flight tasks; runqy workers do not
-			// (yet), in which case the worker stays unknown.
+		if info.State == asynq.TaskStateActive && resp.Timings != nil && resp.Timings.Worker != "" {
+			// runqy workers stamp themselves on the task they run.
+			resp.Worker = &taskWorker{ID: resp.Timings.Worker}
+			if resp.Timings.StartedAt != nil {
+				resp.Worker.Started = resp.Timings.StartedAt.Format(time.RFC3339)
+			}
+		} else if info.State == asynq.TaskStateActive {
+			// asynq-native servers publish their in-flight tasks instead.
 			if servers, err := inspector.Servers(); err == nil {
 			outer:
 				for _, srv := range servers {
@@ -351,15 +356,15 @@ func newListAllTasksHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspe
 		// Timings of the listed page only (one HMGET per task, pipelined).
 		if len(items) > 0 {
 			ctx := r.Context()
-			now := time.Now()
+			now := timings.ClockFor(rc).Now()
 			pipe := rc.Pipeline()
 			cmds := make([]*redis.SliceCmd, len(items))
 			for i, t := range all[start:end] {
-				cmds[i] = pipe.HMGet(ctx, taskHashKey(t.Queue, t.ID), timings.Fields...)
+				cmds[i] = pipe.HMGet(ctx, taskHashKey(t.Queue, t.ID), timings.ListFields...)
 			}
 			if _, err := pipe.Exec(ctx); err == nil {
 				for i, c := range cmds {
-					items[i].Timings = timings.Compute(timings.FieldMap(c.Val()), state, now)
+					items[i].Timings = timings.Compute(timings.FieldMap(timings.ListFields, c.Val()), state, now)
 				}
 			}
 		}

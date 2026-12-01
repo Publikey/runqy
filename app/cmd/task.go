@@ -552,6 +552,16 @@ func printQueuePosition(pos *eta.Position) {
 		wait := time.Duration(*pos.EstimatedWaitSeconds * float64(time.Second)).Round(time.Second)
 		total := time.Duration(*pos.EstimatedTotalSeconds * float64(time.Second)).Round(time.Second)
 		fmt.Printf("Est. wait:   ~%s before it starts, ~%s before its result (%d worker(s), %d slot(s))\n", wait, total, pos.Workers, pos.Slots)
+		if pos.EstimatedWaitLowSeconds != nil && pos.EstimatedWaitHighSeconds != nil {
+			low := time.Duration(*pos.EstimatedWaitLowSeconds * float64(time.Second)).Round(time.Second)
+			high := time.Duration(*pos.EstimatedWaitHighSeconds * float64(time.Second)).Round(time.Second)
+			fmt.Printf("             between ~%s and ~%s\n", low, high)
+		}
+		if pos.Assumption == eta.AssumptionScaleUp {
+			fmt.Println("             no worker yet: counts on the machine the autoscaler is bringing up")
+		}
+	case pos.Reason == eta.ReasonStarved:
+		fmt.Println("Est. wait:   unknown (higher-priority queues currently take all the capacity)")
 	case pos.Reason == eta.ReasonQueuePaused:
 		fmt.Println("Est. wait:   unknown (the queue is paused)")
 	case pos.Reason == eta.ReasonNoWorkers:
@@ -568,7 +578,7 @@ func localTimings(queueName, taskID, state string) *timings.Timings {
 		return nil
 	}
 	defer redisAddr.RDB.Close()
-	t, err := timings.Read(context.Background(), redisAddr.RDB, queueName, taskID, state, time.Now())
+	t, err := timings.Read(context.Background(), redisAddr.RDB, queueName, taskID, state, timings.ClockFor(redisAddr.RDB).Now())
 	if err != nil {
 		return nil
 	}
@@ -597,6 +607,28 @@ func printTimings(t *timings.Timings) {
 	at("Started", t.StartedAt)
 	at("Finished", t.FinishedAt)
 	dur("Pending", t.PendingSeconds)
+	if t.EstimatedWaitSeconds != nil {
+		dur("  estimated", t.EstimatedWaitSeconds)
+	}
 	dur("Run", t.RunSeconds)
 	dur("Total", t.TotalSeconds)
+	if t.Worker != "" {
+		fmt.Printf("%-12s %s\n", "Worker:", t.Worker)
+	}
+	if len(t.Attempts) > 1 || (len(t.Attempts) == 1 && t.Attempts[0].Error != "") {
+		fmt.Println("Attempts:")
+		for i, a := range t.Attempts {
+			line := fmt.Sprintf("  %d. %s, ran %s", i+1, a.Outcome, time.Duration(a.RunSeconds*float64(time.Second)).Round(time.Millisecond))
+			if a.Worker != "" {
+				line += " on " + a.Worker
+			}
+			if a.Error != "" {
+				line += ": " + a.Error
+			}
+			fmt.Println(line)
+		}
+		if t.AttemptsCount > len(t.Attempts) {
+			fmt.Printf("  ... %d more\n", t.AttemptsCount-len(t.Attempts))
+		}
+	}
 }

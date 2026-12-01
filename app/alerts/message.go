@@ -14,6 +14,7 @@ var ruleTitles = map[string]string{
 	queueworker.AlertNoWorkers:        "No workers",
 	queueworker.AlertLatency:          "High latency",
 	queueworker.AlertPending:          "Backlog",
+	queueworker.AlertEstimatedWait:    "Long estimated wait",
 	queueworker.AlertWorkerUnhealthy:  "Unhealthy worker",
 	queueworker.AlertAutoscaleFailure: "Autoscaling failure",
 }

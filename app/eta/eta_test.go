@@ -78,6 +78,7 @@ func (e *env) worker(id string, concurrency int, queues map[string]int, extra ma
 func (e *env) estimate(queue, id string) *Position {
 	e.t.Helper()
 	e.est.snap = nil
+	e.est.positions = map[string]cachedPosition{}
 	pos, err := e.est.Estimate(context.Background(), queue, id)
 	if err != nil {
 		e.t.Fatalf("Estimate: %v", err)
@@ -209,5 +210,185 @@ func TestEstimateJSONShape(t *testing.T) {
 		if _, ok := got[k]; !ok {
 			t.Errorf("missing %q in %s", k, b)
 		}
+	}
+}
+
+// stamp marks a task as running on a worker since `ago` (what the worker's dequeue writes).
+func (e *env) running(queue, id, worker string, ago time.Duration) {
+	ctx := context.Background()
+	e.rdb.LPush(ctx, activeKey(queue), id)
+	e.rdb.HSet(ctx, taskKey(queue, id), "worker", worker, "started_at_ms", time.Now().Add(-ago).UnixMilli())
+}
+
+func TestEstimateUsesRealRemainingTime(t *testing.T) {
+	e := newEnv(t)
+	e.enqueue("img.default", "mine")
+	e.durations("img.default", 10000)
+	e.worker("w1", 2, map[string]int{"img.default": 1},
+		map[string]any{"active": 2, "activity": `{"img.default":{"active":2}}`})
+	e.running("img.default", "r1", "w1", 8*time.Second)  // 2s left
+	e.running("img.default", "r2", "w1", 30*time.Second) // overran: a quarter of the run time left
+
+	pos := e.estimate("img.default", "mine")
+	if w := *pos.EstimatedWaitSeconds; w < 1.5 || w > 2.5 {
+		t.Fatalf("wait %v, want about 2s (the slot freed first)", w)
+	}
+}
+
+func TestEstimateBracket(t *testing.T) {
+	e := newEnv(t)
+	e.enqueue("img.default", "a", "b", "c", "mine")
+	// Mostly quick tasks and two slow ones: median 1s, mean 3s, 90th percentile 8s.
+	e.durations("img.default", 1000, 1000, 1000, 1000, 1000, 2000, 2000, 3000, 8000, 10000)
+	e.worker("w1", 1, map[string]int{"img.default": 1}, nil)
+
+	pos := e.estimate("img.default", "mine")
+	low, mid, high := *pos.EstimatedWaitLowSeconds, *pos.EstimatedWaitSeconds, *pos.EstimatedWaitHighSeconds
+	// 3 tasks ahead: median 1s -> 3s, mean 3s -> 9s, p90 8s -> 24s.
+	if low != 3 || mid != 9 || high != 24 {
+		t.Fatalf("bracket %v / %v / %v, want 3 / 9 / 24", low, mid, high)
+	}
+}
+
+func TestEstimateCountsArrivalsInHigherQueue(t *testing.T) {
+	e := newEnv(t, "img")
+	e.fill("img.low", 10)
+	e.enqueue("img.low", "mine")
+	e.durations("img.high", 1000)
+	e.durations("img.low", 1000)
+	e.worker("w1", 1, map[string]int{"img.high": 5, "img.low": 1}, nil)
+
+	quiet := *e.estimate("img.low", "mine").EstimatedWaitSeconds
+	// img.high received 30 tasks per minute over the last 10 minutes: half the capacity.
+	for _, m := range arrivalMinutes(time.Now()) {
+		e.rdb.Set(context.Background(), arrivalsKey("img.high", m), 30, 0)
+	}
+	busy := e.estimate("img.low", "mine")
+	if quiet != 10 || *busy.EstimatedWaitSeconds < 17 || *busy.EstimatedWaitSeconds > 23 {
+		t.Fatalf("wait %v without arrivals (want 10), %v with (want about 20)", quiet, *busy.EstimatedWaitSeconds)
+	}
+	// The optimistic bound assumes nothing more arrives.
+	if *busy.EstimatedWaitLowSeconds != 10 {
+		t.Fatalf("low bound %v, want 10", *busy.EstimatedWaitLowSeconds)
+	}
+}
+
+func TestEstimateStarved(t *testing.T) {
+	e := newEnv(t, "img")
+	e.fill("img.high", 5)
+	e.enqueue("img.low", "mine")
+	e.durations("img.high", 1000)
+	e.worker("w1", 1, map[string]int{"img.high": 5, "img.low": 1}, nil)
+	for _, m := range arrivalMinutes(time.Now()) {
+		e.rdb.Set(context.Background(), arrivalsKey("img.high", m), 120, 0) // 2/s for a 1/s slot
+	}
+	pos := e.estimate("img.low", "mine")
+	if pos.Reason != ReasonStarved || pos.EstimatedWaitSeconds != nil {
+		t.Fatalf("got %+v, want starved", pos)
+	}
+}
+
+type scaleUpIn time.Duration
+
+func (s scaleUpIn) ExpectedWorker(context.Context, string, time.Time) (time.Duration, bool) {
+	return time.Duration(s), s > 0
+}
+
+func TestEstimateCountsOnScaleUp(t *testing.T) {
+	e := newEnv(t)
+	e.enqueue("img.default", "a", "mine")
+	e.durations("img.default", 5000)
+
+	if pos := e.estimate("img.default", "mine"); pos.Reason != ReasonNoWorkers {
+		t.Fatalf("without autoscaling: %+v", pos)
+	}
+	e.est.SetScaleUpSource(scaleUpIn(3 * time.Minute))
+	pos := e.estimate("img.default", "mine")
+	// The machine is ready in 3 minutes, then runs the task ahead (5s).
+	if pos.Assumption != AssumptionScaleUp || pos.Reason != "" || *pos.EstimatedWaitSeconds != 185 || pos.Workers != 0 {
+		t.Fatalf("got %+v (wait %v)", pos, pos.EstimatedWaitSeconds)
+	}
+	// What the autoscaler and the alerts look at ignores the machine to come.
+	if _, ok := e.est.WaitOf(context.Background(), "img.default"); ok {
+		t.Fatal("WaitOf must not count on a scale-up")
+	}
+}
+
+func TestEstimateNewAndWaitOf(t *testing.T) {
+	e := newEnv(t)
+	e.enqueue("img.default", "a", "b", "c")
+	e.durations("img.default", 2000)
+	e.worker("w1", 1, map[string]int{"img.default": 1}, nil)
+	wait, ok := e.est.WaitOf(context.Background(), "img.default")
+	if !ok || wait != 6*time.Second {
+		t.Fatalf("WaitOf = %v, %v; want 6s (3 tasks of 2s before a new one)", wait, ok)
+	}
+}
+
+func TestEstimateIsCachedBriefly(t *testing.T) {
+	e := newEnv(t)
+	e.enqueue("img.default", "a", "b")
+	ctx := context.Background()
+	first, _ := e.est.Estimate(ctx, "img.default", "b")
+	e.rdb.RPop(ctx, pendingKey("img.default")) // "a" is picked
+	again, _ := e.est.Estimate(ctx, "img.default", "b")
+	if first.Position != 2 || again.Position != 2 {
+		t.Fatalf("positions %d, %d: the second call should reuse the first", first.Position, again.Position)
+	}
+	e.now = e.now.Add(2 * positionTTL)
+	if later, _ := e.est.Estimate(ctx, "img.default", "b"); later.Position != 1 {
+		t.Fatalf("position %d after the cache expired, want 1", later.Position)
+	}
+}
+
+func TestRecordEstimate(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	wait := 12.5
+	pos := &Position{EstimatedWaitSeconds: &wait}
+	e.est.RecordEstimate(ctx, "img.default", "gone", pos)
+	if n, _ := e.rdb.Exists(ctx, taskKey("img.default", "gone")).Result(); n != 0 {
+		t.Fatal("RecordEstimate created a task hash")
+	}
+	e.rdb.HSet(ctx, taskKey("img.default", "t1"), "state", "pending")
+	e.est.RecordEstimate(ctx, "img.default", "t1", pos)
+	if got, _ := e.rdb.HGet(ctx, taskKey("img.default", "t1"), "estimated_wait_ms").Result(); got != "12500" {
+		t.Fatalf("estimated_wait_ms = %q", got)
+	}
+}
+
+func TestQueueTimings(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.enqueue("img.default", "a")
+	e.durations("img.default", 1000, 3000)
+	e.worker("w1", 1, map[string]int{"img.default": 1}, nil)
+	// Waits, newest first: two with the estimate made at enqueue, one without.
+	e.rdb.RPush(ctx, waitsKey("img.default"), "10000:8000", "4000", "6000:9000")
+	for _, m := range arrivalMinutes(time.Now()) {
+		e.rdb.Set(ctx, arrivalsKey("img.default", m), 3, 0)
+	}
+
+	got, err := e.est.QueueTimings(ctx, []string{"img.default", "img.empty"})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("QueueTimings = %v, %v", got, err)
+	}
+	q := got[0]
+	if q.Wait == nil || q.Wait.Samples != 3 || q.Wait.P50Seconds != 6 || q.Wait.P95Seconds != 10 {
+		t.Fatalf("wait %+v", q.Wait)
+	}
+	if q.Run == nil || q.Run.MeanSeconds != 2 {
+		t.Fatalf("run %+v", q.Run)
+	}
+	// Errors: 8-10 = -2 and 9-6 = +3.
+	a := q.EstimateAccuracy
+	if a == nil || a.Samples != 2 || a.MeanErrorSeconds != 0.5 || a.MeanAbsErrorSeconds != 2.5 {
+		t.Fatalf("accuracy %+v", a)
+	}
+	if q.ArrivalsPerMinute != 3 || q.EstimatedWaitSeconds == nil || *q.EstimatedWaitSeconds != 2 {
+		t.Fatalf("arrivals %v, estimated wait %v", q.ArrivalsPerMinute, q.EstimatedWaitSeconds)
+	}
+	if e := got[1]; e.Wait != nil || e.Run != nil || e.EstimateAccuracy != nil || e.EstimatedWaitReason != ReasonNoWorkers {
+		t.Fatalf("empty queue %+v", e)
 	}
 }

@@ -331,6 +331,8 @@ func AddTask(qwConfigDir string, qwStore *queueworker.Store, estimator *eta.Esti
 			Data:          query.Data,
 			QueuePosition: queuePosition(c.Request.Context(), estimator, info),
 		}
+		// Kept on the task: the worker that picks it reports how long it really waited.
+		estimator.RecordEstimate(c.Request.Context(), info.Queue, info.ID, response.QueuePosition)
 		c.JSON(http.StatusOK, response)
 	}
 
@@ -360,7 +362,7 @@ func taskTimings(c *gin.Context, info *asynq.TaskInfo) *timings.Timings {
 	if !ok {
 		return nil
 	}
-	t, err := timings.Read(c.Request.Context(), redisClient, info.Queue, info.ID, info.State.String(), time.Now())
+	t, err := timings.Read(c.Request.Context(), redisClient, info.Queue, info.ID, info.State.String(), timings.ClockFor(redisClient).Now())
 	if err != nil {
 		log.Printf("[WARN] timings of task %s: %v", info.ID, err)
 		return nil

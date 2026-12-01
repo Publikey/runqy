@@ -250,6 +250,11 @@ func checkRule(rule queueworker.AlertRule, q health.QueueHealth) (active bool, m
 		max := rule.MaxLatencyDuration()
 		active = pending > 0 && max > 0 && latency > max
 		return active, fmt.Sprintf("oldest pending job%s has waited %s (threshold %s)", scope, roundDuration(latency), max), true
+	case queueworker.AlertEstimatedWait:
+		max := rule.MaxWaitDuration()
+		wait, known := q.EstimatedWait(rule.SubQueues)
+		active = known && max > 0 && wait > max
+		return active, fmt.Sprintf("a task enqueued now%s would wait about %s (threshold %s, estimate)", scope, roundDuration(wait), max), true
 	case queueworker.AlertPending:
 		active = rule.Threshold > 0 && pending > rule.Threshold
 		return active, fmt.Sprintf("%d jobs pending%s (threshold %d)", pending, scope, rule.Threshold), true

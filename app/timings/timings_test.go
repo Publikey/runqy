@@ -79,3 +79,22 @@ func TestNothingRecorded(t *testing.T) {
 		t.Fatalf("got %+v, want nil", got)
 	}
 }
+
+func TestAttemptsWorkerAndEstimate(t *testing.T) {
+	got := Compute(map[string]string{
+		EnqueuedAtField: ms(time.Minute), "estimated_wait_ms": "8000", "worker": "host:7", "attempts_n": "2",
+		"attempts": `[{"started_at_ms":` + ms(50*time.Second) + `,"run_ms":4000,"worker":"host:3","outcome":"retry","error":"boom"},` +
+			`{"started_at_ms":` + ms(20*time.Second) + `,"run_ms":6500,"worker":"host:7","outcome":"completed"}]`,
+	}, StateCompleted, now)
+	eq(t, "estimated wait", got.EstimatedWaitSeconds, 8)
+	if got.Worker != "host:7" || got.AttemptsCount != 2 || len(got.Attempts) != 2 {
+		t.Fatalf("got %+v", got)
+	}
+	a := got.Attempts[0]
+	if a.Outcome != "retry" || a.Error != "boom" || a.Worker != "host:3" || a.RunSeconds != 4 || !a.StartedAt.Equal(now.Add(-50*time.Second)) {
+		t.Fatalf("first attempt %+v", a)
+	}
+	if got.Attempts[1].RunSeconds != 6.5 {
+		t.Fatalf("second attempt %+v", got.Attempts[1])
+	}
+}

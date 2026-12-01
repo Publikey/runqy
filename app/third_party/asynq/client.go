@@ -47,6 +47,18 @@ func NewClientFromRedisClient(c redis.UniversalClient) *Client {
 	return &Client{broker: rdb.NewRDB(c), sharedConnection: true}
 }
 
+// SetNowFunc makes the client timestamp the tasks it enqueues (pending_since) with now
+// instead of the local clock. runqy passes the Redis clock, which workers measure waits on.
+func (c *Client) SetNowFunc(now func() time.Time) {
+	if r, ok := c.broker.(*rdb.RDB); ok && now != nil {
+		r.SetClock(nowFuncClock(now))
+	}
+}
+
+type nowFuncClock func() time.Time
+
+func (f nowFuncClock) Now() time.Time { return f() }
+
 type OptionType int
 
 const (

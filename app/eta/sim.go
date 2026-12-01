@@ -10,50 +10,65 @@ import (
 
 // simQueue is the state of one sub-queue at the start of the simulation.
 type simQueue struct {
-	Pending int           // tasks waiting (for the target queue: the tasks ahead + the task itself)
+	Pending float64       // tasks waiting (not used for the target queue, see simulate)
 	Paused  bool          // paused queues are never dequeued
-	Avg     time.Duration // mean run time of one task; must be > 0
+	Run     time.Duration // run time of one task in this simulation; must be > 0
+	Rate    float64       // new tasks arriving per second while the simulation runs
 }
 
 // simWorker is one live worker.
 type simWorker struct {
 	Weights     map[string]int  // sub-queue -> priority (0 = idle-only), held queues removed
 	Concurrency int             // tasks it runs at once
-	Busy        []time.Duration // remaining run time of each in-flight task
+	Busy        []time.Duration // time before each occupied slot is free
 }
 
 // simResult is the outcome for the target task.
 type simResult struct {
-	Reached    bool          // the target task was dequeued within the step budget
+	Reached bool // the target task is dequeued
+	// Starved: workers serve the target queue, but the queues that go before it take all
+	// their capacity for as far as the simulation looks.
+	Starved    bool
 	TasksAhead int           // tasks dequeued before it, all queues together
 	Wait       time.Duration // time until it is dequeued
 }
 
-// maxSimSteps bounds the work of one estimate; past it the wait is extrapolated.
-const maxSimSteps = 20000
+// Bounds of one simulation; past them the wait is extrapolated.
+const (
+	maxSimSteps = 20000
+	simHorizon  = 7 * 24 * time.Hour
+)
 
-// simulate replays how the workers would empty the queues if nothing else arrived, and
-// returns when the target queue's last counted task (the one we estimate) is dequeued.
+// simulate replays how the workers would empty the queues, and returns when the target
+// task, which has need-1 tasks before it in the target queue, is dequeued.
 //
-// Each worker slot takes a task as soon as it is free, and keeps it for the queue's mean run
-// time. The queue it takes from follows the workers' polling rules (runqy-worker
-// queue_order.go), with the random weighted draw replaced by its expectation:
+// Each worker slot takes a task as soon as it is free, and keeps it for the queue's run
+// time. Meanwhile the other queues keep receiving tasks at their recent rate. The queue a
+// slot takes from follows the workers' polling rules (runqy-worker queue_order.go), with
+// the random weighted draw replaced by its expectation:
 //   - weighted queues (priority >= 1) share a worker's dequeues in proportion to their
 //     priority, among those that have pending tasks;
 //   - the sub-queues of a strict parent are served highest priority first, the parent
 //     competing against the other queues with the summed weight of its non-empty sub-queues;
 //   - idle-only queues (priority 0) are served only when every weighted queue is empty.
-func simulate(target string, queues map[string]*simQueue, workers []simWorker, strict map[string]bool) simResult {
-	pending := make(map[string]int, len(queues))
-	for name, q := range queues {
-		if !q.Paused {
-			pending[name] = q.Pending
-		}
-	}
-	need := pending[target]
-	if need <= 0 {
+func simulate(target string, need int, queues map[string]*simQueue, workers []simWorker, strict map[string]bool) simResult {
+	tq := queues[target]
+	if need <= 0 || tq == nil || tq.Paused {
 		return simResult{}
 	}
+	pending := make(map[string]float64, len(queues))
+	var arriving []string // queues that receive tasks during the simulation
+	for name, q := range queues {
+		if q.Paused {
+			continue
+		}
+		pending[name] = q.Pending
+		if q.Rate > 0 && name != target {
+			arriving = append(arriving, name)
+		}
+	}
+	// Tasks arriving in the target queue land behind the task: they do not count.
+	pending[target] = float64(need)
 
 	var slots slotHeap
 	states := make([]*workerState, len(workers))
@@ -73,35 +88,49 @@ func simulate(target string, queues map[string]*simQueue, workers []simWorker, s
 	}
 	heap.Init(&slots)
 
-	var res simResult
-	served := 0 // target-queue tasks dequeued so far
+	var clock time.Duration
+	ahead := 0  // tasks dequeued so far
+	served := 0 // of which from the target queue
 	for steps := 0; slots.Len() > 0; steps++ {
 		s := heap.Pop(&slots).(slot)
-		q := states[s.worker].pick(pending)
-		if q == "" {
-			continue // nothing left for this worker: the slot stays idle
-		}
-		pending[q]--
-		if q == target {
-			served++
-			if served == need {
-				return simResult{Reached: true, TasksAhead: res.TasksAhead, Wait: s.free}
-			}
-		}
-		res.TasksAhead++
-		if steps >= maxSimSteps {
+		if steps >= maxSimSteps || s.free > simHorizon {
 			if served == 0 {
-				return simResult{}
+				return simResult{Starved: true}
 			}
 			// Same pace for the rest of the queue.
 			scale := float64(need) / float64(served)
 			return simResult{
 				Reached:    true,
-				TasksAhead: int(float64(res.TasksAhead) * scale),
-				Wait:       time.Duration(float64(s.free) * scale),
+				TasksAhead: int(float64(ahead) * scale),
+				Wait:       time.Duration(float64(clock) * scale),
 			}
 		}
-		s.free += queues[q].Avg
+		if s.free > clock {
+			elapsed := (s.free - clock).Seconds()
+			for _, name := range arriving {
+				pending[name] += queues[name].Rate * elapsed
+			}
+			clock = s.free
+		}
+		q := states[s.worker].pick(pending)
+		if q == "" {
+			// Nothing for this worker now: the slot waits for the next task to arrive in
+			// one of its queues, or stays idle for good when none will.
+			if wait, ok := states[s.worker].nextArrival(pending, queues, target); ok {
+				s.free = clock + wait
+				heap.Push(&slots, s)
+			}
+			continue
+		}
+		pending[q]--
+		if q == target {
+			served++
+			if served == need {
+				return simResult{Reached: true, TasksAhead: ahead, Wait: clock}
+			}
+		}
+		ahead++
+		s.free = clock + queues[q].Run
 		heap.Push(&slots, s)
 	}
 	return simResult{}
@@ -159,7 +188,7 @@ func newWorkerState(w simWorker, strict map[string]bool) *workerState {
 }
 
 // pick returns the queue served by the worker's next dequeue ("" when all are empty).
-func (ws *workerState) pick(pending map[string]int) string {
+func (ws *workerState) pick(pending map[string]float64) string {
 	for _, idle := range []bool{false, true} {
 		var best *pollGroup
 		bestQueue, bestWeight := "", 0
@@ -170,7 +199,7 @@ func (ws *workerState) pick(pending map[string]int) string {
 			}
 			first, weight := "", 0
 			for i, q := range g.queues {
-				if pending[q] <= 0 {
+				if pending[q] < 1-1e-9 {
 					continue
 				}
 				if first == "" {
@@ -197,6 +226,27 @@ func (ws *workerState) pick(pending map[string]int) string {
 		}
 	}
 	return ""
+}
+
+// nextArrival returns how long until one of the worker's queues holds a whole task again.
+func (ws *workerState) nextArrival(pending map[string]float64, queues map[string]*simQueue, target string) (time.Duration, bool) {
+	best := time.Duration(-1)
+	for _, g := range ws.groups {
+		for _, name := range g.queues {
+			q := queues[name]
+			if q == nil || q.Paused || q.Rate <= 0 || name == target {
+				continue
+			}
+			wait := time.Duration((1-pending[name])/q.Rate*float64(time.Second)) + time.Millisecond
+			if wait < time.Millisecond {
+				wait = time.Millisecond
+			}
+			if best < 0 || wait < best {
+				best = wait
+			}
+		}
+	}
+	return best, best >= 0
 }
 
 func parentOf(queue string) string {

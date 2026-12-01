@@ -14,6 +14,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	_ "modernc.org/sqlite"
 
+	"github.com/Publikey/runqy/eta"
 	queueworker "github.com/Publikey/runqy/queues"
 	"github.com/Publikey/runqy/third_party/asynq"
 )
@@ -60,7 +61,7 @@ func TestAddTaskBatchStampsLimitsAtEnqueue(t *testing.T) {
 		c.Set("client", asynq.NewClientFromRedisClient(rdb))
 		c.Set("rdb", rdb)
 	})
-	r.POST("/batch", AddTaskBatch(t.TempDir(), store))
+	r.POST("/batch", AddTaskBatch(t.TempDir(), store, eta.New(rdb, nil)))
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, httptest.NewRequest("POST", "/batch",
 		strings.NewReader(`{"queue":"video.low","timeout":60,"jobs":[{"a":1},{"a":2}]}`)))
@@ -78,5 +79,20 @@ func TestAddTaskBatchStampsLimitsAtEnqueue(t *testing.T) {
 		if h["pending_timeout"] != "300" || h["active_timeout"] != "60" {
 			t.Errorf("task %s limits = pending %q / active %q, want 300 / 60", id, h["pending_timeout"], h["active_timeout"])
 		}
+		if h["enqueued_at_ms"] == "" {
+			t.Errorf("task %s has no enqueued_at_ms", id)
+		}
+	}
+
+	// The response places the last task of the batch, and the arrivals are counted.
+	if !strings.Contains(rec.Body.String(), `"queue_position":{"position":2,"queue_pending":2`) {
+		t.Errorf("no position of the last task in %s", rec.Body.String())
+	}
+	keys, _ := rdb.Keys(ctx, "asynq:{video.low}:arrivals:*").Result()
+	if len(keys) != 1 {
+		t.Fatalf("arrival counters = %v", keys)
+	}
+	if n, _ := rdb.Get(ctx, keys[0]).Int(); n != 2 {
+		t.Errorf("arrivals = %d, want 2", n)
 	}
 }
