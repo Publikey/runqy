@@ -901,6 +901,53 @@ const docTemplate = `{
         }
     },
     "definitions": {
+        "eta.Position": {
+            "type": "object",
+            "properties": {
+                "estimated_completion_at": {
+                    "type": "string"
+                },
+                "estimated_run_seconds": {
+                    "description": "Mean run time of the sub-queue's recent tasks",
+                    "type": "number"
+                },
+                "estimated_start_at": {
+                    "type": "string"
+                },
+                "estimated_tasks_ahead": {
+                    "description": "Estimated tasks, in every queue served by the same workers, picked before this one",
+                    "type": "integer"
+                },
+                "estimated_total_seconds": {
+                    "description": "Wait + run: estimated time before the result is ready",
+                    "type": "number"
+                },
+                "estimated_wait_seconds": {
+                    "description": "Estimated time before a worker picks the task",
+                    "type": "number"
+                },
+                "position": {
+                    "description": "Exact: 1 means the task is the next one of its sub-queue",
+                    "type": "integer"
+                },
+                "queue_pending": {
+                    "description": "Pending tasks in the sub-queue (exact)",
+                    "type": "integer"
+                },
+                "reason": {
+                    "description": "Why there is no estimate: queue_paused, no_workers or no_duration_data",
+                    "type": "string"
+                },
+                "slots": {
+                    "description": "Total concurrency of those workers",
+                    "type": "integer"
+                },
+                "workers": {
+                    "description": "Live workers serving the sub-queue",
+                    "type": "integer"
+                }
+            }
+        },
         "api.BatchTaskRequest": {
             "type": "object",
             "required": [
@@ -1299,6 +1346,14 @@ const docTemplate = `{
         "models.GenericResponsePost": {
             "type": "object",
             "properties": {
+                "queue_position": {
+                    "description": "Set while the task is pending",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/eta.Position"
+                        }
+                    ]
+                },
                 "data": {
                     "type": "object"
                 },
@@ -1374,6 +1429,14 @@ const docTemplate = `{
         "models.ResponseGet": {
             "type": "object",
             "properties": {
+                "queue_position": {
+                    "description": "Set while the task is pending",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/eta.Position"
+                        }
+                    ]
+                },
                 "info": {
                     "$ref": "#/definitions/models.GetTaskInfoDoc"
                 }

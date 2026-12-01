@@ -5,7 +5,7 @@
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { base } from '$app/paths';
-	import type { TaskDetail, TaskState } from '$lib/api/types';
+	import type { QueuePosition, TaskDetail, TaskState } from '$lib/api/types';
 	import {
 		getTaskAnyQueue,
 		TaskNotFoundError,
@@ -200,7 +200,8 @@
 			status: s === 'scheduled' ? 'upcoming' : st('pending'),
 			tone: 'neutral',
 			time: t.pending_since,
-			timeLabel: 'Since'
+			timeLabel: 'Since',
+			note: s === 'pending' && t.queue_position ? `#${t.queue_position.position} of ${t.queue_position.queue_pending}` : undefined
 		});
 		steps.push({
 			key: 'active',
@@ -270,6 +271,20 @@
 		return parts.slice(0, 2).join(' ');
 	}
 
+	const noEstimate: Record<NonNullable<QueuePosition['reason']>, string> = {
+		queue_paused: 'Unknown: the queue is paused',
+		no_workers: 'Unknown: no live worker serves this queue',
+		no_duration_data: 'Unknown: no run time recorded yet for this queue'
+	};
+
+	function waitText(qp: QueuePosition): string {
+		if (qp.estimated_wait_seconds === null) return qp.reason ? noEstimate[qp.reason] : 'Unknown';
+		const wait = Math.round(qp.estimated_wait_seconds);
+		const start = wait <= 0 ? 'Starts now' : `Starts in ~${fmtSecs(wait)}`;
+		const total = Math.round(qp.estimated_total_seconds ?? 0);
+		return total > 0 ? `${start}, result in ~${fmtSecs(total)}` : start;
+	}
+
 	function fmtTime(t: string | undefined): string | undefined {
 		if (!t) return undefined;
 		const d = new Date(t);
@@ -290,6 +305,14 @@
 		if (!task) return [];
 		const t = task;
 		const items: KV[] = [];
+		const qp = t.state === 'pending' ? t.queue_position : undefined;
+		if (qp) {
+			items.push({ label: 'Position in sub-queue', value: `${qp.position} of ${qp.queue_pending}` });
+			if (qp.estimated_tasks_ahead !== null) {
+				items.push({ label: 'Tasks ahead (estimate)', value: `~${qp.estimated_tasks_ahead}, all queues of its workers` });
+			}
+			items.push({ label: 'Estimated wait', value: waitText(qp) });
+		}
 		if (t.state === 'active') {
 			items.push(t.worker ? { label: 'Worker', render: workerLink } : { label: 'Worker', value: 'Not reported by the worker' });
 			if (t.worker?.started) items.push({ label: 'Started', value: fmtTime(t.worker.started) });

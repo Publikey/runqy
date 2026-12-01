@@ -3,6 +3,8 @@ package models
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/Publikey/runqy/eta"
 )
 
 type APIErrorResponse struct {
@@ -76,9 +78,14 @@ type Request struct {
 type GenericResponsePost struct {
 	Info AddTaskInfoDoc  `json:"info"`
 	Data json.RawMessage `json:"data" swaggertype:"object"`
+	// QueuePosition is set while the task is pending (see ResponseGet).
+	QueuePosition *eta.Position `json:"queue_position,omitempty"`
 }
 type ResponseGet struct {
 	Info GetTaskInfoDoc
+	// QueuePosition is set while the task is pending: its exact position in its sub-queue
+	// and the estimated wait before a worker picks it.
+	QueuePosition *eta.Position `json:"queue_position,omitempty"`
 }
 
 type AddTaskInfoDoc struct {

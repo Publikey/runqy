@@ -12,6 +12,7 @@ import (
 
 	"github.com/Publikey/runqy/autoscale"
 	"github.com/Publikey/runqy/control"
+	"github.com/Publikey/runqy/eta"
 	queueworker "github.com/Publikey/runqy/queues"
 )
 
@@ -173,6 +174,7 @@ type TaskInfo struct {
 	NextProcessAt string          `json:"next_process_at,omitempty"`
 	CompletedAt   string          `json:"completed_at,omitempty"`
 	Result        json.RawMessage `json:"result,omitempty"`
+	QueuePosition *eta.Position   `json:"queue_position,omitempty"`
 }
 
 // TaskListResponse is the response for listing tasks

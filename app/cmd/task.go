@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Publikey/runqy/client"
+	"github.com/Publikey/runqy/eta"
 	"github.com/Publikey/runqy/models"
 	queueworker "github.com/Publikey/runqy/queues"
 	"github.com/Publikey/runqy/third_party/asynq"
@@ -364,6 +365,9 @@ func runTaskGet(cmd *cobra.Command, args []string) error {
 	fmt.Printf("Retried:     %d\n", info.Retried)
 	fmt.Printf("Timeout:     %s\n", info.Timeout)
 	fmt.Printf("Deadline:    %s\n", formatTime(info.Deadline))
+	if info.State == asynq.TaskStatePending {
+		printQueuePosition(localQueuePosition(queueName, taskID))
+	}
 	fmt.Println()
 	fmt.Println("Payload:")
 	fmt.Println(prettyJSON(info.Payload))
@@ -400,6 +404,7 @@ func runTaskGetRemote(queueName, taskID string) error {
 	if info.Deadline != "" {
 		fmt.Printf("Deadline:    %s\n", info.Deadline)
 	}
+	printQueuePosition(info.QueuePosition)
 	fmt.Println()
 	fmt.Println("Payload:")
 	fmt.Println(prettyJSON(info.Payload))
@@ -507,4 +512,48 @@ func prettyJSON(data []byte) string {
 		return string(data)
 	}
 	return "  " + string(pretty)
+}
+
+// localQueuePosition estimates a pending task's position with direct Redis access. The
+// database is only used for the queues' strict_priority setting: without it every queue
+// is treated as weighted.
+func localQueuePosition(queueName, taskID string) *eta.Position {
+	redisAddr, err := models.BuildRedisConns(GetConfig())
+	if err != nil {
+		return nil
+	}
+	defer redisAddr.RDB.Close()
+	var source eta.QueueSource
+	if pgDB, err := models.BuildPostgresDB(GetConfig()); err == nil {
+		defer pgDB.Close()
+		source = queueworker.NewStore(pgDB, redisAddr.RDB)
+	}
+	pos, err := eta.New(redisAddr.RDB, source).Estimate(context.Background(), queueName, taskID)
+	if err != nil {
+		return nil
+	}
+	return pos
+}
+
+// printQueuePosition prints where a pending task stands (nothing for nil).
+func printQueuePosition(pos *eta.Position) {
+	if pos == nil {
+		return
+	}
+	fmt.Printf("Position:    %d of %d in its sub-queue (exact)\n", pos.Position, pos.QueuePending)
+	if pos.EstimatedTasksAhead != nil {
+		fmt.Printf("Ahead:       ~%d task(s) across the queues sharing its workers (estimate)\n", *pos.EstimatedTasksAhead)
+	}
+	switch {
+	case pos.EstimatedWaitSeconds != nil:
+		wait := time.Duration(*pos.EstimatedWaitSeconds * float64(time.Second)).Round(time.Second)
+		total := time.Duration(*pos.EstimatedTotalSeconds * float64(time.Second)).Round(time.Second)
+		fmt.Printf("Est. wait:   ~%s before it starts, ~%s before its result (%d worker(s), %d slot(s))\n", wait, total, pos.Workers, pos.Slots)
+	case pos.Reason == eta.ReasonQueuePaused:
+		fmt.Println("Est. wait:   unknown (the queue is paused)")
+	case pos.Reason == eta.ReasonNoWorkers:
+		fmt.Println("Est. wait:   unknown (no live worker serves this queue)")
+	case pos.Reason == eta.ReasonNoDurationData:
+		fmt.Println("Est. wait:   unknown (no run time recorded yet for this queue)")
+	}
 }

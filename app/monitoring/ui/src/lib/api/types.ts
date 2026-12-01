@@ -500,6 +500,26 @@ export interface AlertsOverview {
 /** Task states listable across queues (GET /api/tasks). */
 export type ListableTaskState = 'active' | 'pending' | 'scheduled' | 'retry' | 'archived' | 'completed';
 
+/**
+ * Where a pending task stands. Only `position` and `queue_pending` are exact; the
+ * `estimated_*` fields are null when the server cannot estimate (see `reason`).
+ */
+export interface QueuePosition {
+	/** Exact position in the task's sub-queue (1 = next one). */
+	position: number;
+	queue_pending: number;
+	/** Estimated tasks picked before this one, counting the other queues its workers serve. */
+	estimated_tasks_ahead: number | null;
+	estimated_wait_seconds: number | null;
+	estimated_run_seconds: number | null;
+	estimated_total_seconds: number | null;
+	estimated_start_at: string | null;
+	estimated_completion_at: string | null;
+	workers: number;
+	slots: number;
+	reason?: 'queue_paused' | 'no_workers' | 'no_duration_data';
+}
+
 /** A task as returned by GET /api/tasks and GET /api/tasks/{id}: the per-queue task detail plus its queue. */
 export interface TaskDetail extends Task {
 	/** RFC3339; set while pending when the task hash records it. */
@@ -512,6 +532,8 @@ export interface TaskDetail extends Task {
 	limits?: Partial<Record<'ttl_completed' | 'ttl_archived' | 'pending_timeout' | 'active_timeout', number>>;
 	/** Only when the task is active and its worker reports it (asynq-native servers). */
 	worker?: { id: string; started: string; deadline?: string };
+	/** Only on GET /api/tasks/{id}, while the task is pending. */
+	queue_position?: QueuePosition;
 }
 
 export interface AllTasksResponse {

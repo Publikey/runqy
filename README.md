@@ -142,6 +142,30 @@ task = client.enqueue('image-resize', {'image': 'img003.jpg'})
 
 See the [API Reference](https://runqy.com/docs/server/api/) for all endpoints.
 
+### Queue position and estimated wait
+
+While a task is pending, `GET /queue/{id}` (and the response of `POST /queue/add`, `runqy task get`, the dashboard task page and the Python SDK) returns a `queue_position` object:
+
+```json
+"queue_position": {
+  "position": 2,
+  "queue_pending": 2,
+  "estimated_tasks_ahead": 5,
+  "estimated_wait_seconds": 20,
+  "estimated_run_seconds": 4,
+  "estimated_total_seconds": 24,
+  "estimated_start_at": "2026-12-01T09:48:11Z",
+  "estimated_completion_at": "2026-12-01T09:48:15Z",
+  "workers": 1,
+  "slots": 2
+}
+```
+
+- `position` and `queue_pending` are **exact**: the task's rank in its own sub-queue (1 = next one).
+- Everything prefixed with `estimated_` is an **estimate**. Workers share their slots between sub-queues by priority, so tasks of other queues (higher priorities, strict parents, weighted draws) may be picked first. The server simulates how the live workers will empty the queues they serve, using the current pending counts, the workers' concurrency and in-flight tasks, and the mean run time of each sub-queue's recent tasks. `estimated_tasks_ahead` counts every task expected to be picked before this one; `estimated_wait_seconds` is the time before a worker picks it and `estimated_total_seconds` adds its own run time.
+- Tasks that arrive later in a higher-priority queue are not predicted, so the estimate can grow. Scale-ups by the autoscaler are not predicted either.
+- When there is no estimate the fields are `null` and `reason` says why: `queue_paused`, `no_workers` (no live worker serves the sub-queue) or `no_duration_data` (no task of these queues has completed yet; run times are recorded by runqy-worker releases that include this feature).
+
 ---
 
 ## Examples

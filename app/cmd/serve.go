@@ -16,6 +16,7 @@ import (
 	"github.com/Publikey/runqy/autoscale"
 	"github.com/Publikey/runqy/autoscale/provider"
 	"github.com/Publikey/runqy/control"
+	"github.com/Publikey/runqy/eta"
 	_ "github.com/Publikey/runqy/docs"
 	"github.com/Publikey/runqy/health"
 	"github.com/Publikey/runqy/models"
@@ -316,6 +317,8 @@ func runServe(cmd *cobra.Command, args []string) {
 	alertsAPI := &alerts.API{Store: alertSettingsStore, Redis: redisAddr.RDB, Vault: vaultStore, PublicURL: publicURL}
 	alertEngine := alerts.NewEngine(health.NewCollector(qwStore, inspector, redisAddr.RDB), alertSettingsStore, redisAddr.RDB, vaultStore, publicURL)
 	alertEngine.Start()
+	// Queue position and wait estimate of pending tasks (GET /queue/{id}, dashboard task page).
+	estimator := eta.New(redisAddr.RDB, qwStore)
 	controlAPI := &control.API{Redis: redisAddr.RDB, Queues: qwStore}
 	if debugMode {
 		log.Println("[AUTOSCALE] Autoscaler started")
@@ -337,6 +340,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			DB:                     db,
 			VaultStore:             vaultStore,
 			QueueStore:             qwStore,
+			Estimator:              estimator,
 			AuthStore:              authStore,
 			AutoscaleStore:         autoscaleInstanceStore,
 			AutoscaleProviderStore: autoscaleProviderStore,
@@ -457,7 +461,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		})
 	})
 
-	api.SetupAPI(router, qwStore, cfg.QueueWorkersDir, cfg, redisAddr.AsynqOpt)
+	api.SetupAPI(router, qwStore, cfg.QueueWorkersDir, cfg, redisAddr.AsynqOpt, estimator)
 	api.SetupVaultsAPI(router, vaultStore, cfg.APIKey)
 	api.SetupAutoscaleAPI(router, autoscaleInstanceStore, autoscaleProviderStore, redisAddr.RDB, cfg.APIKey)
 	api.SetupAlertsAPI(router, alertsAPI, cfg.APIKey)

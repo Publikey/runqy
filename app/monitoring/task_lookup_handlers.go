@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Publikey/runqy/eta"
 	"github.com/Publikey/runqy/third_party/asynq"
 )
 
@@ -43,6 +44,8 @@ type taskDetail struct {
 	KeyTTL *int64 `json:"key_ttl_seconds,omitempty"`
 	// Set when the task is active and an asynq server reports it in its active workers.
 	Worker *taskWorker `json:"worker,omitempty"`
+	// Set while the task is pending: exact position in its sub-queue and estimated wait.
+	QueuePosition *eta.Position `json:"queue_position,omitempty"`
 }
 
 type taskListItem struct {
@@ -103,7 +106,7 @@ func parseNanoTime(s string) string {
 	return time.Unix(0, n).Format(time.RFC3339)
 }
 
-func newGetTaskByIDHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspector, pf PayloadFormatter, rf ResultFormatter) http.HandlerFunc {
+func newGetTaskByIDHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspector, estimator *eta.Estimator, pf PayloadFormatter, rf ResultFormatter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := mux.Vars(r)["task_id"]
 		if id == "" {
@@ -157,6 +160,12 @@ func newGetTaskByIDHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspec
 		if ttl, err := rc.TTL(ctx, key).Result(); err == nil && ttl > 0 {
 			secs := int64(ttl.Seconds())
 			resp.KeyTTL = &secs
+		}
+		if info.State == asynq.TaskStatePending {
+			// Best effort: the task is shown without its position if it cannot be computed.
+			if pos, err := estimator.Estimate(ctx, qname, id); err == nil {
+				resp.QueuePosition = pos
+			}
 		}
 		if info.State == asynq.TaskStateActive {
 			// Only asynq-native servers publish their in-flight tasks; runqy workers do not

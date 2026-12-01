@@ -30,8 +30,10 @@ type Worker struct {
 	Healthy    bool
 	Protected  bool
 	LastBeat   int64 // unix seconds
-	Active     int   // in-flight tasks; -1 when the worker does not report it (older workers)
-	LastTaskAt int64 // unix seconds of last task start/finish; 0 if none or not reported
+	// Concurrency is how many tasks the worker runs at once; 0 when not reported.
+	Concurrency int
+	Active      int   // in-flight tasks; -1 when the worker does not report it (older workers)
+	LastTaskAt  int64 // unix seconds of last task start/finish; 0 if none or not reported
 	// ByQueue is the same activity per full sub-queue name ("activity" field); nil when
 	// the worker does not report it (older workers).
 	ByQueue map[string]QueueActivity
@@ -62,6 +64,9 @@ func ParseWorker(id string, data map[string]string) Worker {
 	}
 	if lb, err := strconv.ParseInt(data["last_beat"], 10, 64); err == nil {
 		w.LastBeat = lb
+	}
+	if n, err := strconv.Atoi(data["concurrency"]); err == nil {
+		w.Concurrency = n
 	}
 	if n, err := strconv.Atoi(data["active"]); err == nil {
 		w.Active = n

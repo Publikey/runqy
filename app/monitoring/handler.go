@@ -12,6 +12,7 @@ import (
 	asprovider "github.com/Publikey/runqy/autoscale/provider"
 	"github.com/Publikey/runqy/config"
 	"github.com/Publikey/runqy/control"
+	"github.com/Publikey/runqy/eta"
 	queueworker "github.com/Publikey/runqy/queues"
 	"github.com/Publikey/runqy/third_party/asynq"
 	"github.com/Publikey/runqy/vaults"
@@ -66,6 +67,9 @@ type Options struct {
 	//
 	// This field is optional.
 	QueueStore *queueworker.Store
+
+	// Estimator computes the queue position of pending tasks (optional).
+	Estimator *eta.Estimator
 
 	// AuthStore is the authentication store for admin user management.
 	//
@@ -200,7 +204,7 @@ func muxRouter(opts Options, rc redis.UniversalClient, inspector *asynq.Inspecto
 
 	// Cross-queue task endpoints (Tasks page, live task page).
 	api.HandleFunc("/tasks", newListAllTasksHandlerFunc(rc, inspector, payloadFmt, resultFmt)).Methods("GET")
-	api.HandleFunc("/tasks/{task_id}", newGetTaskByIDHandlerFunc(rc, inspector, payloadFmt, resultFmt)).Methods("GET")
+	api.HandleFunc("/tasks/{task_id}", newGetTaskByIDHandlerFunc(rc, inspector, opts.Estimator, payloadFmt, resultFmt)).Methods("GET")
 
 	// Task endpoints.
 	api.HandleFunc("/queues/{qname}/active_tasks", newListActiveTasksHandlerFunc(inspector, payloadFmt)).Methods("GET")

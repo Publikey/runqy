@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Publikey/runqy/eta"
 	"github.com/Publikey/runqy/third_party/asynq"
 )
 
@@ -30,7 +31,7 @@ func newLookupEnv(t *testing.T) *lookupEnv {
 	inspector := asynq.NewInspectorFromRedisClient(rdb)
 	router := mux.NewRouter()
 	router.HandleFunc("/api/tasks", newListAllTasksHandlerFunc(rdb, inspector, DefaultPayloadFormatter, DefaultResultFormatter)).Methods("GET")
-	router.HandleFunc("/api/tasks/{task_id}", newGetTaskByIDHandlerFunc(rdb, inspector, DefaultPayloadFormatter, DefaultResultFormatter)).Methods("GET")
+	router.HandleFunc("/api/tasks/{task_id}", newGetTaskByIDHandlerFunc(rdb, inspector, eta.New(rdb, nil), DefaultPayloadFormatter, DefaultResultFormatter)).Methods("GET")
 	return &lookupEnv{rdb: rdb, client: asynq.NewClientFromRedisClient(rdb), inspector: inspector, router: router}
 }
 
@@ -194,5 +195,30 @@ func TestListAllTasksPendingSortedByPendingSince(t *testing.T) {
 	}
 	if len(r.Tasks) != 2 || r.Tasks[0].ID != "older" || r.Tasks[1].ID != "newer" || r.Tasks[0].PendingSince == "" {
 		t.Fatalf("unexpected order: %+v", r.Tasks)
+	}
+}
+
+// A pending task carries its queue position; other states do not.
+func TestGetTaskByIDQueuePosition(t *testing.T) {
+	e := newLookupEnv(t)
+	e.enqueue(t, "video.high", "t-1")
+	e.enqueue(t, "video.high", "t-2")
+	e.enqueue(t, "video.high", "t-later", asynq.ProcessIn(time.Hour))
+
+	var got map[string]any
+	if code := e.get(t, "/api/tasks/t-2", &got); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	pos, _ := got["queue_position"].(map[string]any)
+	if pos["position"] != float64(2) || pos["queue_pending"] != float64(2) || pos["reason"] != "no_workers" {
+		t.Fatalf("queue_position %v", got["queue_position"])
+	}
+
+	got = nil
+	if code := e.get(t, "/api/tasks/t-later", &got); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	if _, ok := got["queue_position"]; ok {
+		t.Fatalf("scheduled task must not have a queue position: %v", got["queue_position"])
 	}
 }
