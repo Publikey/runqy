@@ -11,6 +11,7 @@ import (
 	queueworker "github.com/Publikey/runqy/queues"
 	"github.com/gin-gonic/gin"
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -49,6 +50,7 @@ type TaskInfoResponse struct {
 	CompletedAt   string `json:"completed_at,omitempty"`
 	Result        string `json:"result,omitempty"`
 	QueuePosition *eta.Position `json:"queue_position,omitempty"`
+	Timings       *timings.Timings `json:"timings,omitempty"`
 }
 
 // TaskListResponse is the response for listing tasks
@@ -342,6 +344,7 @@ func getTaskHandler(inspector *asynq.Inspector, estimator *eta.Estimator) gin.Ha
 			resp.Result = string(info.Result)
 		}
 		resp.QueuePosition = queuePosition(c.Request.Context(), estimator, info)
+		resp.Timings = taskTimings(c, info)
 
 		c.JSON(http.StatusOK, resp)
 	}

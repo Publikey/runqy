@@ -222,3 +222,42 @@ func TestGetTaskByIDQueuePosition(t *testing.T) {
 		t.Fatalf("scheduled task must not have a queue position: %v", got["queue_position"])
 	}
 }
+
+// Timings recorded on the task hash are returned on the task and in the lists.
+func TestTaskTimings(t *testing.T) {
+	e := newLookupEnv(t)
+	ctx := context.Background()
+	e.enqueue(t, "video.high", "t-1")
+	now := time.Now()
+	e.rdb.HSet(ctx, "asynq:{video.high}:t:t-1",
+		"enqueued_at_ms", now.Add(-40*time.Second).UnixMilli(), "pending_ms", 5000)
+
+	var got map[string]any
+	if code := e.get(t, "/api/tasks/t-1", &got); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	tm, _ := got["timings"].(map[string]any)
+	if tm["enqueued_at"] == nil {
+		t.Fatalf("timings %v", got["timings"])
+	}
+	// 5s of earlier attempts + the current wait (the task was just pushed to pending).
+	if p, _ := tm["pending_seconds"].(float64); p < 5 || p > 8 {
+		t.Fatalf("pending_seconds %v", tm["pending_seconds"])
+	}
+	if total, _ := tm["total_seconds"].(float64); total < 40 || total > 43 {
+		t.Fatalf("total_seconds %v", tm["total_seconds"])
+	}
+	if _, ok := tm["run_seconds"]; ok {
+		t.Fatalf("a pending task has no run time: %v", tm)
+	}
+
+	var list struct {
+		Tasks []map[string]any `json:"tasks"`
+	}
+	if code := e.get(t, "/api/tasks?state=pending", &list); code != http.StatusOK || len(list.Tasks) != 1 {
+		t.Fatalf("list: status %d, %d tasks", code, len(list.Tasks))
+	}
+	if lt, _ := list.Tasks[0]["timings"].(map[string]any); lt["enqueued_at"] == nil {
+		t.Fatalf("list timings %v", list.Tasks[0]["timings"])
+	}
+}

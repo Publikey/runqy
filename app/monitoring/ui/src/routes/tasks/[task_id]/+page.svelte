@@ -15,7 +15,7 @@
 		deleteTask
 	} from '$lib/api/client';
 	import { toaster } from '$lib/stores/toaster';
-	import { formatDateTime, formatRelativeTime, truncateId } from '$lib/utils/format';
+	import { formatDateTime, formatRelativeTime, formatSeconds, truncateId } from '$lib/utils/format';
 	import { taskStatus, type Tone } from '$lib/utils/status';
 	import JsonViewer from '$lib/components/JsonViewer.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
@@ -29,8 +29,10 @@
 		KeyValue,
 		MoreLink,
 		Shimmer,
-		Spinner
+		Spinner,
+		StatStrip
 	} from '$lib/components/ui';
+	import type { Stat } from '$lib/components/ui/StatStrip.svelte';
 	import type { KV } from '$lib/components/ui/KeyValue.svelte';
 	import {
 		Check,
@@ -199,8 +201,8 @@
 			label: 'Pending',
 			status: s === 'scheduled' ? 'upcoming' : st('pending'),
 			tone: 'neutral',
-			time: t.pending_since,
-			timeLabel: 'Since',
+			time: t.pending_since ?? t.timings?.enqueued_at,
+			timeLabel: t.pending_since ? 'Since' : 'Enqueued',
 			note: s === 'pending' && t.queue_position ? `#${t.queue_position.position} of ${t.queue_position.queue_pending}` : undefined
 		});
 		steps.push({
@@ -208,7 +210,7 @@
 			label: 'Active',
 			status: s === 'scheduled' ? 'upcoming' : st('active'),
 			tone: 'accent',
-			time: t.worker?.started,
+			time: t.worker?.started ?? t.timings?.started_at,
 			timeLabel: 'Started',
 			note: t.retried > 0 ? `attempt ${t.retried + 1}` : undefined
 		});
@@ -234,6 +236,36 @@
 	}
 
 	let steps = $derived(task ? stepsFor(task) : []);
+
+	// ---- Timings ----
+
+	/** Pending / run / total; a step still in progress is marked as counting. */
+	let timingStats = $derived.by((): Stat[] => {
+		const tm = task?.timings;
+		if (!task || !tm) return [];
+		const done = task.state === 'completed' || task.state === 'archived';
+		const stats: Stat[] = [
+			{
+				label: task.state === 'pending' ? 'Pending (so far)' : 'Pending',
+				value: formatSeconds(tm.pending_seconds),
+				hint: 'waiting for a worker'
+			},
+			{
+				label: task.state === 'active' ? 'Run (so far)' : 'Run',
+				value: formatSeconds(tm.run_seconds),
+				hint: task.retried > 0 ? 'all attempts' : undefined
+			}
+		];
+		if (task.retried > 0 && tm.last_run_seconds !== undefined) {
+			stats.push({ label: 'Last attempt', value: formatSeconds(tm.last_run_seconds), hint: 'latest run alone' });
+		}
+		stats.push({
+			label: done ? 'Total' : 'Total (so far)',
+			value: formatSeconds(tm.total_seconds),
+			hint: done ? 'enqueue to end' : 'since enqueue'
+		});
+		return stats;
+	});
 
 	const markerTone: Record<Tone, string> = {
 		neutral: 'border-line-strong text-fg bg-raised',
@@ -313,6 +345,13 @@
 			}
 			items.push({ label: 'Estimated wait', value: waitText(qp) });
 		}
+		const tm = t.timings;
+		if (tm?.enqueued_at) items.push({ label: 'Enqueued', value: fmtTime(tm.enqueued_at) });
+		if (tm?.first_started_at && tm.first_started_at !== tm.started_at) {
+			items.push({ label: 'First started', value: fmtTime(tm.first_started_at) });
+		}
+		if (tm?.started_at && !t.worker?.started) items.push({ label: 'Started', value: fmtTime(tm.started_at) });
+		if (tm?.finished_at) items.push({ label: 'Finished', value: fmtTime(tm.finished_at) });
 		if (t.state === 'active') {
 			items.push(t.worker ? { label: 'Worker', render: workerLink } : { label: 'Worker', value: 'Not reported by the worker' });
 			if (t.worker?.started) items.push({ label: 'Started', value: fmtTime(t.worker.started) });
@@ -454,6 +493,11 @@
 					</li>
 				{/each}
 			</ol>
+			{#if timingStats.length > 0}
+				<div class="mt-4 border-t border-line-subtle pt-4">
+					<StatStrip items={timingStats} mobileColumns={3} />
+				</div>
+			{/if}
 		</Panel>
 
 		{#if t.error_message}

@@ -22,6 +22,14 @@ export function formatDuration(ms: number): string {
 }
 
 /**
+ * Format a duration in seconds: "850ms", "4.5s", "3m 12s", "2h 5m".
+ */
+export function formatSeconds(seconds: number | undefined | null): string {
+	if (seconds === undefined || seconds === null) return '-';
+	return formatDuration(Math.max(0, Math.round(seconds * 1000)));
+}
+
+/**
  * Format a number with commas
  */
 export function formatNumber(num: number): string {

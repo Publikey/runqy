@@ -501,6 +501,26 @@ export interface AlertsOverview {
 export type ListableTaskState = 'active' | 'pending' | 'scheduled' | 'retry' | 'archived' | 'completed';
 
 /**
+ * When a task went through each step and how long it spent there. Timestamps are RFC3339,
+ * durations seconds; a value nobody recorded is absent. While the task is not finished,
+ * the duration of its current step and the total are measured up to the request.
+ */
+export interface TaskTimings {
+	enqueued_at?: string;
+	/** Differs from started_at only after a retry. */
+	first_started_at?: string;
+	started_at?: string;
+	finished_at?: string;
+	/** Waiting for a worker, all attempts together. */
+	pending_seconds?: number;
+	/** Running, all attempts together. */
+	run_seconds?: number;
+	last_run_seconds?: number;
+	/** enqueued_at to finished_at (or to now). */
+	total_seconds?: number;
+}
+
+/**
  * Where a pending task stands. Only `position` and `queue_pending` are exact; the
  * `estimated_*` fields are null when the server cannot estimate (see `reason`).
  */
@@ -532,6 +552,7 @@ export interface TaskDetail extends Task {
 	limits?: Partial<Record<'ttl_completed' | 'ttl_archived' | 'pending_timeout' | 'active_timeout', number>>;
 	/** Only when the task is active and its worker reports it (asynq-native servers). */
 	worker?: { id: string; started: string; deadline?: string };
+	timings?: TaskTimings;
 	/** Only on GET /api/tasks/{id}, while the task is pending. */
 	queue_position?: QueuePosition;
 }

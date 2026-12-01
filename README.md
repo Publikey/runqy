@@ -166,6 +166,29 @@ While a task is pending, `GET /queue/{id}` (and the response of `POST /queue/add
 - Tasks that arrive later in a higher-priority queue are not predicted, so the estimate can grow. Scale-ups by the autoscaler are not predicted either.
 - When there is no estimate the fields are `null` and `reason` says why: `queue_paused`, `no_workers` (no live worker serves the sub-queue) or `no_duration_data` (no task of these queues has completed yet; run times are recorded by runqy-worker releases that include this feature).
 
+### Task timings
+
+`GET /queue/{id}` also returns a `timings` object (shown by `runqy task get`, the dashboard task page and Tasks list, and the Python SDK):
+
+```json
+"timings": {
+  "enqueued_at": "2026-12-01T10:24:01.666Z",
+  "first_started_at": "2026-12-01T10:24:05.474Z",
+  "started_at": "2026-12-01T10:24:05.474Z",
+  "finished_at": "2026-12-01T10:24:06.976Z",
+  "pending_seconds": 3.805,
+  "run_seconds": 1.5,
+  "last_run_seconds": 1.5,
+  "total_seconds": 5.31
+}
+```
+
+- `enqueued_at`: when the server accepted the task. `started_at`: start of the latest attempt (`first_started_at` differs only after a retry). `finished_at`: when it completed or failed for good.
+- `pending_seconds`: time spent waiting for a worker; `run_seconds`: time spent running. Both add up all attempts; `last_run_seconds` is the latest attempt alone.
+- `total_seconds`: from `enqueued_at` to `finished_at`. With retries it also includes the delays between attempts, so it can exceed pending + run.
+- While the task is not finished, the duration of its current step and the total are measured up to the request.
+- A value that was not recorded is left out: tasks enqueued before this version have no `enqueued_at`, and the start, run and end values need a runqy-worker release that records them. They are kept as long as the task itself (`ttl_completed` / `ttl_archived`), and not at all for queues with `redis_storage: false`.
+
 ---
 
 ## Examples

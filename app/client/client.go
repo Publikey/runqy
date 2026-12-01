@@ -9,6 +9,7 @@ import (
 	queueworker "github.com/Publikey/runqy/queues"
 	t "github.com/Publikey/runqy/tasks"
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -29,6 +30,8 @@ func LimitFields(limits queueworker.ResolvedLimits, activeTimeout time.Duration)
 		"ttl_archived":    strconv.FormatInt(int64(limits.TTLArchived.Seconds()), 10),
 		"pending_timeout": strconv.FormatInt(int64(limits.PendingTimeout.Seconds()), 10),
 		"active_timeout":  strconv.FormatInt(int64(activeTimeout.Seconds()), 10),
+		// When the task entered the system (see package timings).
+		timings.EnqueuedAtField: timings.Now(),
 	})
 }
 

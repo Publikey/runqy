@@ -14,6 +14,7 @@ import (
 
 	"github.com/Publikey/runqy/eta"
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
 )
 
 // ****************************************************************************
@@ -46,13 +47,16 @@ type taskDetail struct {
 	Worker *taskWorker `json:"worker,omitempty"`
 	// Set while the task is pending: exact position in its sub-queue and estimated wait.
 	QueuePosition *eta.Position `json:"queue_position,omitempty"`
+	// When the task entered, started and finished, how long it waited and ran.
+	Timings *timings.Timings `json:"timings,omitempty"`
 }
 
 type taskListItem struct {
 	*taskInfo
-	Group        string `json:"group,omitempty"`
-	IsOrphaned   bool   `json:"is_orphaned"`
-	PendingSince string `json:"pending_since,omitempty"`
+	Group        string           `json:"group,omitempty"`
+	IsOrphaned   bool             `json:"is_orphaned"`
+	PendingSince string           `json:"pending_since,omitempty"`
+	Timings      *timings.Timings `json:"timings,omitempty"`
 }
 
 type listAllTasksResponse struct {
@@ -156,6 +160,9 @@ func newGetTaskByIDHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspec
 					resp.Limits[taskExtraFields[i]] = n
 				}
 			}
+		}
+		if t, err := timings.Read(ctx, rc, qname, id, info.State.String(), time.Now()); err == nil {
+			resp.Timings = t
 		}
 		if ttl, err := rc.TTL(ctx, key).Result(); err == nil && ttl > 0 {
 			secs := int64(ttl.Seconds())
@@ -340,6 +347,21 @@ func newListAllTasksHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspe
 				item.PendingSince = time.Unix(0, ns).Format(time.RFC3339)
 			}
 			items = append(items, item)
+		}
+		// Timings of the listed page only (one HMGET per task, pipelined).
+		if len(items) > 0 {
+			ctx := r.Context()
+			now := time.Now()
+			pipe := rc.Pipeline()
+			cmds := make([]*redis.SliceCmd, len(items))
+			for i, t := range all[start:end] {
+				cmds[i] = pipe.HMGet(ctx, taskHashKey(t.Queue, t.ID), timings.Fields...)
+			}
+			if _, err := pipe.Exec(ctx); err == nil {
+				for i, c := range cmds {
+					items[i].Timings = timings.Compute(timings.FieldMap(c.Val()), state, now)
+				}
+			}
 		}
 		writeResponseJSON(w, listAllTasksResponse{Tasks: items, Total: total, Page: page, Size: size})
 	}

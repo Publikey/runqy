@@ -13,6 +13,7 @@ import (
 	"github.com/Publikey/runqy/models"
 	queueworker "github.com/Publikey/runqy/queues"
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
 	"github.com/spf13/cobra"
 )
 
@@ -365,6 +366,7 @@ func runTaskGet(cmd *cobra.Command, args []string) error {
 	fmt.Printf("Retried:     %d\n", info.Retried)
 	fmt.Printf("Timeout:     %s\n", info.Timeout)
 	fmt.Printf("Deadline:    %s\n", formatTime(info.Deadline))
+	printTimings(localTimings(queueName, taskID, info.State.String()))
 	if info.State == asynq.TaskStatePending {
 		printQueuePosition(localQueuePosition(queueName, taskID))
 	}
@@ -404,6 +406,7 @@ func runTaskGetRemote(queueName, taskID string) error {
 	if info.Deadline != "" {
 		fmt.Printf("Deadline:    %s\n", info.Deadline)
 	}
+	printTimings(info.Timings)
 	printQueuePosition(info.QueuePosition)
 	fmt.Println()
 	fmt.Println("Payload:")
@@ -556,4 +559,44 @@ func printQueuePosition(pos *eta.Position) {
 	case pos.Reason == eta.ReasonNoDurationData:
 		fmt.Println("Est. wait:   unknown (no run time recorded yet for this queue)")
 	}
+}
+
+// localTimings reads a task's timings with direct Redis access.
+func localTimings(queueName, taskID, state string) *timings.Timings {
+	redisAddr, err := models.BuildRedisConns(GetConfig())
+	if err != nil {
+		return nil
+	}
+	defer redisAddr.RDB.Close()
+	t, err := timings.Read(context.Background(), redisAddr.RDB, queueName, taskID, state, time.Now())
+	if err != nil {
+		return nil
+	}
+	return t
+}
+
+// printTimings prints the timings that were recorded (nothing for nil).
+func printTimings(t *timings.Timings) {
+	if t == nil {
+		return
+	}
+	at := func(label string, v *time.Time) {
+		if v != nil {
+			fmt.Printf("%-12s %s\n", label+":", v.Local().Format("2006-01-02 15:04:05"))
+		}
+	}
+	dur := func(label string, v *float64) {
+		if v != nil {
+			fmt.Printf("%-12s %s\n", label+":", time.Duration(*v*float64(time.Second)).Round(time.Millisecond))
+		}
+	}
+	at("Enqueued", t.EnqueuedAt)
+	if t.FirstStartedAt != nil && t.StartedAt != nil && !t.FirstStartedAt.Equal(*t.StartedAt) {
+		at("First start", t.FirstStartedAt)
+	}
+	at("Started", t.StartedAt)
+	at("Finished", t.FinishedAt)
+	dur("Pending", t.PendingSeconds)
+	dur("Run", t.RunSeconds)
+	dur("Total", t.TotalSeconds)
 }

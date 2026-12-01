@@ -1437,8 +1437,53 @@ const docTemplate = `{
                         }
                     ]
                 },
+                "timings": {
+                    "description": "Recorded timings of the task",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/timings.Timings"
+                        }
+                    ]
+                },
                 "info": {
                     "$ref": "#/definitions/models.GetTaskInfoDoc"
+                }
+            }
+        },
+        "timings.Timings": {
+            "type": "object",
+            "properties": {
+                "enqueued_at": {
+                    "description": "When the server accepted the task",
+                    "type": "string"
+                },
+                "finished_at": {
+                    "description": "When the task completed or failed for good",
+                    "type": "string"
+                },
+                "first_started_at": {
+                    "description": "When a worker first picked the task",
+                    "type": "string"
+                },
+                "last_run_seconds": {
+                    "description": "Run time of the latest finished attempt",
+                    "type": "number"
+                },
+                "pending_seconds": {
+                    "description": "Time spent waiting for a worker, all attempts together",
+                    "type": "number"
+                },
+                "run_seconds": {
+                    "description": "Time spent running, all attempts together",
+                    "type": "number"
+                },
+                "started_at": {
+                    "description": "Start of the latest attempt",
+                    "type": "string"
+                },
+                "total_seconds": {
+                    "description": "From enqueued_at to finished_at (or to now while not finished)",
+                    "type": "number"
                 }
             }
         },

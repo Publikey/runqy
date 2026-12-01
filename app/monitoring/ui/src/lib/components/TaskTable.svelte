@@ -1,7 +1,7 @@
 <script lang="ts">
-	import type { Task, TaskState } from '$lib/api/types';
+	import type { Task, TaskState, TaskTimings } from '$lib/api/types';
 	import { base } from '$app/paths';
-	import { formatRelativeTime, truncateId } from '$lib/utils/format';
+	import { formatRelativeTime, formatSeconds, truncateId } from '$lib/utils/format';
 	import { Search, Copy, X, Play, Archive, Trash2, Inbox, ChevronRight } from '@lucide/svelte';
 	import { Badge, IconButton, EmptyState, Shimmer, KeyValue } from '$lib/components/ui';
 	import JsonViewer from './JsonViewer.svelte';
@@ -54,11 +54,29 @@
 	let canArchive = $derived(taskState === 'pending' || taskState === 'scheduled' || taskState === 'retry');
 	let canDelete = $derived(taskState !== 'active');
 
-	// Columns: [checkbox], id, type, [queue], state-specific ones, actions.
+	// Timings come with the cross-queue list only: the column shows when a task has some.
+	const timingsOf = (task: Task): TaskTimings | undefined => (task as Task & { timings?: TaskTimings }).timings;
+	let showTimings = $derived(tasks.some((t) => timingsOf(t)));
+
+	/** Waited / ran / total, whichever the task has reached. */
+	function timingParts(task: Task): { label: string; value: string }[] {
+		const t = timingsOf(task);
+		if (!t) return [];
+		const parts: { label: string; value: string }[] = [];
+		if (t.pending_seconds !== undefined) parts.push({ label: 'waited', value: formatSeconds(t.pending_seconds) });
+		if (t.run_seconds !== undefined) parts.push({ label: 'ran', value: formatSeconds(t.run_seconds) });
+		if (t.total_seconds !== undefined && (task.state === 'completed' || task.state === 'archived')) {
+			parts.push({ label: 'total', value: formatSeconds(t.total_seconds) });
+		}
+		return parts;
+	}
+
+	// Columns: [checkbox], id, type, [queue], [timings], state-specific ones, actions.
 	let colCount = $derived(
 		3 +
 			(selectable ? 1 : 0) +
 			(showQueue ? 1 : 0) +
+			(showTimings ? 1 : 0) +
 			(taskState === 'retry' || taskState === 'archived' ? 1 : 0) +
 			(taskState === 'scheduled' || taskState === 'retry' ? 1 : 0) +
 			(taskState === 'completed' ? 1 : 0) +
@@ -135,6 +153,9 @@
 					<th class="hidden md:table-cell">Type</th>
 					{#if showQueue}
 						<th class="hidden md:table-cell">Queue</th>
+					{/if}
+					{#if showTimings}
+						<th class="hidden sm:table-cell">Timing</th>
 					{/if}
 					{#if taskState === 'retry' || taskState === 'archived'}
 						<th class="text-right">Retries</th>
@@ -226,6 +247,15 @@
 									>
 										{task.queue}
 									</a>
+								</td>
+							{/if}
+							{#if showTimings}
+								<td class="hidden sm:table-cell text-fg-muted tabular-nums whitespace-nowrap">
+									{#each timingParts(task) as part, i (part.label)}
+										{#if i > 0}<span class="mx-1.5 text-fg-faint">·</span>{/if}<span class="text-fg-subtle">{part.label}</span> {part.value}
+									{:else}
+										-
+									{/each}
 								</td>
 							{/if}
 							{#if taskState === 'retry' || taskState === 'archived'}

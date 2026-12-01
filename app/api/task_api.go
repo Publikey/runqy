@@ -17,6 +17,7 @@ import (
 	"github.com/Publikey/runqy/utilities"
 	"github.com/gin-gonic/gin"
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -24,6 +25,7 @@ import (
 //
 //	@Summary		Get the information about the task in the queue and it's response if any.
 //	@Description	Retrieve task status instantly, or long-poll with ?wait=true until completed/archived (30s timeout).
+//	@Description	timings gives when the task entered, started and finished, and how long it waited and ran.
 //	@Description	While the task is pending, queue_position gives its exact position in its sub-queue and an estimate of the tasks picked before it and of its wait.
 //	@Tags			queue
 //	@Accept			json
@@ -114,6 +116,7 @@ func getTaskStatus(c *gin.Context, estimator *eta.Estimator) {
 	}
 	response := models.ResponseGet{
 		Info:          taskDoc,
+		Timings:       taskTimings(c, resp),
 		QueuePosition: queuePosition(c.Request.Context(), estimator, resp),
 	}
 	c.JSON(http.StatusOK, response)
@@ -345,6 +348,24 @@ func queuePosition(ctx context.Context, estimator *eta.Estimator, info *asynq.Ta
 		return nil
 	}
 	return pos
+}
+
+// taskTimings returns the task's recorded timings (nil when there are none or on error).
+func taskTimings(c *gin.Context, info *asynq.TaskInfo) *timings.Timings {
+	rdb, ok := c.Get("rdb")
+	if !ok || info == nil {
+		return nil
+	}
+	redisClient, ok := rdb.(*redis.Client)
+	if !ok {
+		return nil
+	}
+	t, err := timings.Read(c.Request.Context(), redisClient, info.Queue, info.ID, info.State.String(), time.Now())
+	if err != nil {
+		log.Printf("[WARN] timings of task %s: %v", info.ID, err)
+		return nil
+	}
+	return t
 }
 
 func waitForResult(ctx context.Context, i *asynq.Inspector, queue, taskID string) (*asynq.TaskInfo, error) {

@@ -14,6 +14,7 @@ import (
 	"github.com/Publikey/runqy/control"
 	"github.com/Publikey/runqy/eta"
 	queueworker "github.com/Publikey/runqy/queues"
+	"github.com/Publikey/runqy/timings"
 )
 
 // APIClient handles HTTP requests to the remote runqy server
@@ -161,20 +162,21 @@ func (c *APIClient) UnpauseQueue(queueName string) error {
 
 // TaskInfo represents task information from the API
 type TaskInfo struct {
-	ID            string          `json:"id"`
-	Type          string          `json:"type"`
-	Queue         string          `json:"queue"`
-	State         string          `json:"state"`
-	Payload       json.RawMessage `json:"payload"`
-	MaxRetry      int             `json:"max_retry"`
-	Retried       int             `json:"retried"`
-	LastErr       string          `json:"last_err,omitempty"`
-	Timeout       string          `json:"timeout"`
-	Deadline      string          `json:"deadline,omitempty"`
-	NextProcessAt string          `json:"next_process_at,omitempty"`
-	CompletedAt   string          `json:"completed_at,omitempty"`
-	Result        json.RawMessage `json:"result,omitempty"`
-	QueuePosition *eta.Position   `json:"queue_position,omitempty"`
+	ID            string           `json:"id"`
+	Type          string           `json:"type"`
+	Queue         string           `json:"queue"`
+	State         string           `json:"state"`
+	Payload       json.RawMessage  `json:"payload"`
+	MaxRetry      int              `json:"max_retry"`
+	Retried       int              `json:"retried"`
+	LastErr       string           `json:"last_err,omitempty"`
+	Timeout       string           `json:"timeout"`
+	Deadline      string           `json:"deadline,omitempty"`
+	NextProcessAt string           `json:"next_process_at,omitempty"`
+	CompletedAt   string           `json:"completed_at,omitempty"`
+	Result        json.RawMessage  `json:"result,omitempty"`
+	QueuePosition *eta.Position    `json:"queue_position,omitempty"`
+	Timings       *timings.Timings `json:"timings,omitempty"`
 }
 
 // TaskListResponse is the response for listing tasks
