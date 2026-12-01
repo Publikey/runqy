@@ -148,12 +148,14 @@ While a task is pending, `GET /queue/{id}` (and the response of `POST /queue/add
 
 ```json
 "queue_position": {
-  "position": 2,
-  "queue_pending": 2,
-  "estimated_tasks_ahead": 5,
-  "estimated_wait_seconds": 20,
+  "position": 3,
+  "queue_pending": 3,
+  "estimated_tasks_ahead": 7,
+  "estimated_wait_seconds": 40,
+  "estimated_wait_low_seconds": 25,
+  "estimated_wait_high_seconds": 70,
   "estimated_run_seconds": 4,
-  "estimated_total_seconds": 24,
+  "estimated_total_seconds": 44,
   "estimated_start_at": "2026-12-01T09:48:11Z",
   "estimated_completion_at": "2026-12-01T09:48:15Z",
   "workers": 1,
@@ -162,32 +164,81 @@ While a task is pending, `GET /queue/{id}` (and the response of `POST /queue/add
 ```
 
 - `position` and `queue_pending` are **exact**: the task's rank in its own sub-queue (1 = next one).
-- Everything prefixed with `estimated_` is an **estimate**. Workers share their slots between sub-queues by priority, so tasks of other queues (higher priorities, strict parents, weighted draws) may be picked first. The server simulates how the live workers will empty the queues they serve, using the current pending counts, the workers' concurrency and in-flight tasks, and the mean run time of each sub-queue's recent tasks. `estimated_tasks_ahead` counts every task expected to be picked before this one; `estimated_wait_seconds` is the time before a worker picks it and `estimated_total_seconds` adds its own run time.
-- Tasks that arrive later in a higher-priority queue are not predicted, so the estimate can grow. Scale-ups by the autoscaler are not predicted either.
-- When there is no estimate the fields are `null` and `reason` says why: `queue_paused`, `no_workers` (no live worker serves the sub-queue) or `no_duration_data` (no task of these queues has completed yet; run times are recorded by runqy-worker releases that include this feature).
+- Everything prefixed with `estimated_` is an **estimate**. Workers share their slots between sub-queues by priority, so tasks of other queues (higher priorities, strict parents, weighted draws) may be picked first. The server simulates how the live workers will empty the queues they serve, from:
+  - the pending tasks of every queue those workers serve;
+  - the workers' concurrency and what their in-flight tasks have left to run;
+  - the mean run time of each sub-queue's recent tasks;
+  - the rate at which tasks arrived in the other queues over the last 10 minutes, assumed to continue.
+- `estimated_tasks_ahead` counts every task expected to be picked before this one; `estimated_wait_seconds` is the time before a worker picks it and `estimated_total_seconds` adds its own run time.
+- `estimated_wait_low_seconds` / `estimated_wait_high_seconds` bracket the wait: median run times and no new task on one side, 90th percentile run times on the other.
+- `assumption: "scale_up"` means no worker serves the queue yet and the estimate counts on the machine the autoscaler is bringing up, using the time earlier instances of the queue took to boot.
+- When there is no estimate the fields are `null` and `reason` says why: `queue_paused`, `no_workers` (no live worker, and no scale-up to count on), `starved` (higher-priority queues take all the capacity of its workers) or `no_duration_data` (no task of these queues has completed yet).
+- `POST /queue/add-batch` returns the `queue_position` of the last task of the batch: by then the whole batch has been picked.
+
+Requires a runqy-worker release that records run times; older workers only allow the exact position.
 
 ### Task timings
 
-`GET /queue/{id}` also returns a `timings` object (shown by `runqy task get`, the dashboard task page and Tasks list, and the Python SDK):
+`GET /queue/{id}` also returns a `timings` object (shown by `runqy task get`, the dashboard task page and task lists, and the Python SDK):
 
 ```json
 "timings": {
-  "enqueued_at": "2026-12-01T10:24:01.666Z",
-  "first_started_at": "2026-12-01T10:24:05.474Z",
-  "started_at": "2026-12-01T10:24:05.474Z",
-  "finished_at": "2026-12-01T10:24:06.976Z",
-  "pending_seconds": 3.805,
-  "run_seconds": 1.5,
+  "enqueued_at": "2026-12-01T10:46:56.839Z",
+  "first_started_at": "2026-12-01T10:47:00.611Z",
+  "started_at": "2026-12-01T10:47:24.102Z",
+  "finished_at": "2026-12-01T10:47:25.602Z",
+  "pending_seconds": 27.2,
+  "run_seconds": 2.3,
   "last_run_seconds": 1.5,
-  "total_seconds": 5.31
+  "total_seconds": 28.8,
+  "estimated_wait_seconds": 3,
+  "worker": "gpu-1:77",
+  "attempts_count": 2,
+  "attempts": [
+    {"started_at": "2026-12-01T10:47:00.611Z", "run_seconds": 0.8, "worker": "gpu-2:12", "outcome": "retry", "error": "CUDA out of memory"},
+    {"started_at": "2026-12-01T10:47:24.102Z", "run_seconds": 1.5, "worker": "gpu-1:77", "outcome": "completed"}
+  ]
 }
 ```
 
 - `enqueued_at`: when the server accepted the task. `started_at`: start of the latest attempt (`first_started_at` differs only after a retry). `finished_at`: when it completed or failed for good.
 - `pending_seconds`: time spent waiting for a worker; `run_seconds`: time spent running. Both add up all attempts; `last_run_seconds` is the latest attempt alone.
 - `total_seconds`: from `enqueued_at` to `finished_at`. With retries it also includes the delays between attempts, so it can exceed pending + run.
+- `estimated_wait_seconds`: the wait estimated when the task was enqueued, to compare with `pending_seconds`.
+- `worker`: the worker running the task, or that ran its latest attempt. `attempts`: each attempt that ended, with its outcome (`completed`, `retry`, `failed`, `pending_timeout`, `lease_expired` when its worker was lost) and error. The first 20 are kept.
 - While the task is not finished, the duration of its current step and the total are measured up to the request.
-- A value that was not recorded is left out: tasks enqueued before this version have no `enqueued_at`, and the start, run and end values need a runqy-worker release that records them. They are kept as long as the task itself (`ttl_completed` / `ttl_archived`), and not at all for queues with `redis_storage: false`.
+- All timestamps are taken on the Redis server's clock, by the server and the workers alike, so durations do not depend on the clocks of the hosts.
+- A value that was not recorded is left out: tasks enqueued before this version have no `enqueued_at`, and everything from the start of the task on needs a runqy-worker release that records it. Timings are kept as long as the task itself (`ttl_completed` / `ttl_archived`), and not at all for queues with `redis_storage: false`.
+
+### Queue timings
+
+Per sub-queue, the dashboard queue page and `GET /monitoring/api/queue_timings` show what recent tasks went through and what a new one should expect:
+
+- wait and run times of the recent tasks (mean, median, 95th percentile);
+- tasks enqueued per minute;
+- the estimated wait of a task enqueued now, with its bracket;
+- the accuracy of the estimates: for tasks whose wait was estimated at enqueue, how far the estimate was from the wait that followed (mean error, mean and median absolute error).
+
+The same figures are exported to Prometheus: `runqy_queue_wait_seconds`, `runqy_queue_run_seconds`, `runqy_queue_arrivals_per_minute`, `runqy_queue_estimated_wait_seconds` and `runqy_queue_wait_estimate_error_seconds`.
+
+The estimated wait can also drive alerts and autoscaling:
+
+```yaml
+alerts:
+  rules:
+    - type: estimated_wait    # a task enqueued now would wait more than 15m
+      max_wait: 15m
+
+queues:
+  inference:
+    autoscale:
+      scale_up:
+        - trigger: estimated_wait   # one more worker when the wait exceeds 5m
+          max_wait: "5m"
+          sub_queues: [premium]     # optional
+```
+
+Both look at the workers that exist: without a live worker or recorded run times there is no estimate and they stay quiet (`no_workers` covers a queue nobody serves).
 
 ---
 

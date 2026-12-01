@@ -65,7 +65,8 @@
 		const parts: { label: string; value: string }[] = [];
 		if (t.pending_seconds !== undefined) parts.push({ label: 'waited', value: formatSeconds(t.pending_seconds) });
 		if (t.run_seconds !== undefined) parts.push({ label: 'ran', value: formatSeconds(t.run_seconds) });
-		if (t.total_seconds !== undefined && (task.state === 'completed' || task.state === 'archived')) {
+		// The per-queue lists do not repeat the state on each task: the table's state is theirs.
+		if (t.total_seconds !== undefined && (taskState === 'completed' || taskState === 'archived')) {
 			parts.push({ label: 'total', value: formatSeconds(t.total_seconds) });
 		}
 		return parts;

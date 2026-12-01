@@ -366,7 +366,7 @@ export interface AutoscaleProvider {
 	updated_at: string;
 }
 
-export type ScaleTriggerType = 'no_workers' | 'queue_depth' | 'latency' | 'schedule' | 'idle';
+export type ScaleTriggerType = 'no_workers' | 'queue_depth' | 'latency' | 'estimated_wait' | 'schedule' | 'idle';
 
 export interface ScaleTrigger {
 	trigger: ScaleTriggerType;
@@ -376,7 +376,8 @@ export interface ScaleTrigger {
 	duration?: string; // schedule scale_up: how long to hold the target
 	timeout?: string;
 	max_latency?: string; // latency: oldest pending job age that triggers a scale-up
-	sub_queues?: string[]; // no_workers / queue_depth / latency / idle: only watch these sub-queues (short names)
+	max_wait?: string; // estimated_wait: estimated wait of a new task that triggers a scale-up
+	sub_queues?: string[]; // no_workers / queue_depth / latency / estimated_wait / idle: only watch these sub-queues (short names)
 }
 
 export interface AutoscaleInstanceSpec {
@@ -428,13 +429,14 @@ export interface PlaygroundEnqueueResponse {
 
 // ---- Alerting ----
 
-export type AlertRuleType = 'no_workers' | 'latency' | 'pending' | 'worker_unhealthy' | 'autoscale_failure';
+export type AlertRuleType = 'no_workers' | 'latency' | 'estimated_wait' | 'pending' | 'worker_unhealthy' | 'autoscale_failure';
 
 export interface AlertRule {
 	type: AlertRuleType;
 	for?: string; // condition must hold this long before firing
 	resolve_after?: string; // condition must stay clear this long before resolving (default 5m)
 	max_latency?: string; // latency
+	max_wait?: string; // estimated_wait
 	threshold?: number; // pending
 	when_idle?: boolean; // no_workers: also fire when nothing is pending
 	disabled?: boolean; // queue override: turn this rule type off
@@ -518,6 +520,52 @@ export interface TaskTimings {
 	last_run_seconds?: number;
 	/** enqueued_at to finished_at (or to now). */
 	total_seconds?: number;
+	/** Wait the server estimated when the task was enqueued. */
+	estimated_wait_seconds?: number;
+	/** Worker that ran the latest attempt (or is running it). */
+	worker?: string;
+	/** Attempts that ended, oldest first (first 20; single task only). */
+	attempts?: TaskAttempt[];
+	attempts_count?: number;
+}
+
+export interface TaskAttempt {
+	started_at?: string;
+	run_seconds: number;
+	worker?: string;
+	outcome: 'completed' | 'retry' | 'failed' | 'pending_timeout' | 'lease_expired' | string;
+	error?: string;
+}
+
+export type NoEstimateReason = 'queue_paused' | 'no_workers' | 'no_duration_data' | 'starved';
+
+/** Recent samples of a duration, seconds. */
+export interface TimingDist {
+	samples: number;
+	mean_seconds: number;
+	p50_seconds: number;
+	p95_seconds: number;
+}
+
+/** GET /api/queue_timings: what one sub-queue's recent tasks went through. */
+export interface QueueTimings {
+	queue: string;
+	wait?: TimingDist;
+	run?: TimingDist;
+	/** Estimated minus actual waits of tasks estimated at enqueue. */
+	estimate_accuracy?: {
+		samples: number;
+		mean_error_seconds: number;
+		mean_abs_error_seconds: number;
+		median_abs_error_seconds: number;
+	};
+	arrivals_per_minute: number;
+	/** Estimated wait of a task enqueued now. */
+	estimated_wait_seconds: number | null;
+	estimated_wait_low_seconds: number | null;
+	estimated_wait_high_seconds: number | null;
+	estimated_wait_reason?: NoEstimateReason;
+	assumption?: 'scale_up';
 }
 
 /**
@@ -531,13 +579,18 @@ export interface QueuePosition {
 	/** Estimated tasks picked before this one, counting the other queues its workers serve. */
 	estimated_tasks_ahead: number | null;
 	estimated_wait_seconds: number | null;
+	/** Bracket: median run times and no new task / 90th percentile run times. */
+	estimated_wait_low_seconds: number | null;
+	estimated_wait_high_seconds: number | null;
 	estimated_run_seconds: number | null;
 	estimated_total_seconds: number | null;
 	estimated_start_at: string | null;
 	estimated_completion_at: string | null;
 	workers: number;
 	slots: number;
-	reason?: 'queue_paused' | 'no_workers' | 'no_duration_data';
+	/** No worker yet: the estimate counts on the machine the autoscaler is bringing up. */
+	assumption?: 'scale_up';
+	reason?: NoEstimateReason;
 }
 
 /** A task as returned by GET /api/tasks and GET /api/tasks/{id}: the per-queue task detail plus its queue. */

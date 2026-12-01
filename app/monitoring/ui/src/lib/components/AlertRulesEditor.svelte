@@ -20,6 +20,7 @@
 	const ruleTypes: { value: AlertRuleType; label: string; hint: string }[] = [
 		{ value: 'no_workers', label: 'No workers', hint: 'No live worker serves the queue' },
 		{ value: 'latency', label: 'Latency', hint: 'Oldest pending job waited longer than the threshold' },
+		{ value: 'estimated_wait', label: 'Estimated wait', hint: 'A task enqueued now would wait longer than the threshold (estimate)' },
 		{ value: 'pending', label: 'Backlog', hint: 'More jobs pending than the threshold' },
 		{ value: 'worker_unhealthy', label: 'Unhealthy worker', hint: 'A worker reports a degraded state' },
 		{ value: 'autoscale_failure', label: 'Autoscaling failure', hint: 'Provisioning failed or an instance was destroyed for failure' }
@@ -32,6 +33,7 @@
 		if (!nextType) return;
 		const rule: AlertRule = { type: nextType };
 		if (nextType === 'latency') rule.max_latency = '10m';
+		if (nextType === 'estimated_wait') rule.max_wait = '10m';
 		if (nextType === 'pending') rule.threshold = 100;
 		if (nextType === 'no_workers') rule.for = '2m';
 		rules = [...rules, rule];
@@ -77,12 +79,16 @@
 							<Field label="Max latency" for="{id}-latency" class="w-28">
 								<input id="{id}-latency" type="text" bind:value={rule.max_latency} placeholder="10m" class="input" {disabled} />
 							</Field>
+						{:else if rule.type === 'estimated_wait'}
+							<Field label="Max wait" for="{id}-wait" class="w-28">
+								<input id="{id}-wait" type="text" bind:value={rule.max_wait} placeholder="10m" class="input" {disabled} />
+							</Field>
 						{:else if rule.type === 'pending'}
 							<Field label="Threshold" for="{id}-threshold" class="w-28">
 								<input id="{id}-threshold" type="number" bind:value={rule.threshold} min="1" class="input" {disabled} />
 							</Field>
 						{/if}
-						{#if override && (rule.type === 'no_workers' || rule.type === 'latency' || rule.type === 'pending')}
+						{#if override && (rule.type === 'no_workers' || rule.type === 'latency' || rule.type === 'estimated_wait' || rule.type === 'pending')}
 							<Field label="Sub-queues (optional)" for="{id}-subs" class="flex-1 min-w-36">
 								<input
 									id="{id}-subs"

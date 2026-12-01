@@ -17,6 +17,7 @@
 	import { toaster } from '$lib/stores/toaster';
 	import { formatDateTime, formatRelativeTime, formatSeconds, truncateId } from '$lib/utils/format';
 	import { taskStatus, type Tone } from '$lib/utils/status';
+	import { estimateWithRange, noEstimateText } from '$lib/utils/estimate';
 	import JsonViewer from '$lib/components/JsonViewer.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import {
@@ -237,6 +238,20 @@
 
 	let steps = $derived(task ? stepsFor(task) : []);
 
+	// ---- Attempts ----
+
+	const outcomeLabel: Record<string, { label: string; tone: Tone }> = {
+		completed: { label: 'Completed', tone: 'success' },
+		retry: { label: 'Failed, retried', tone: 'warning' },
+		failed: { label: 'Failed', tone: 'danger' },
+		pending_timeout: { label: 'Waited too long', tone: 'danger' },
+		lease_expired: { label: 'Worker lost', tone: 'warning' }
+	};
+
+	// Worth a panel once there is something a single line does not say: several attempts, or one that failed.
+	let attempts = $derived(task?.timings?.attempts ?? []);
+	let showAttempts = $derived(attempts.length > 1 || attempts.some((a) => a.outcome !== 'completed'));
+
 	// ---- Timings ----
 
 	/** Pending / run / total; a step still in progress is marked as counting. */
@@ -248,7 +263,10 @@
 			{
 				label: task.state === 'pending' ? 'Pending (so far)' : 'Pending',
 				value: formatSeconds(tm.pending_seconds),
-				hint: 'waiting for a worker'
+				hint:
+					tm.estimated_wait_seconds !== undefined
+						? `estimated ${formatSeconds(tm.estimated_wait_seconds)} at enqueue`
+						: 'waiting for a worker'
 			},
 			{
 				label: task.state === 'active' ? 'Run (so far)' : 'Run',
@@ -303,18 +321,14 @@
 		return parts.slice(0, 2).join(' ');
 	}
 
-	const noEstimate: Record<NonNullable<QueuePosition['reason']>, string> = {
-		queue_paused: 'Unknown: the queue is paused',
-		no_workers: 'Unknown: no live worker serves this queue',
-		no_duration_data: 'Unknown: no run time recorded yet for this queue'
-	};
-
 	function waitText(qp: QueuePosition): string {
-		if (qp.estimated_wait_seconds === null) return qp.reason ? noEstimate[qp.reason] : 'Unknown';
-		const wait = Math.round(qp.estimated_wait_seconds);
-		const start = wait <= 0 ? 'Starts now' : `Starts in ~${fmtSecs(wait)}`;
-		const total = Math.round(qp.estimated_total_seconds ?? 0);
-		return total > 0 ? `${start}, result in ~${fmtSecs(total)}` : start;
+		if (qp.estimated_wait_seconds === null) return qp.reason ? `Unknown: ${noEstimateText[qp.reason]}` : 'Unknown';
+		const wait = qp.estimated_wait_seconds;
+		const start =
+			Math.round(wait) <= 0 ? 'Starts now' : `Starts in ${estimateWithRange(wait, qp.estimated_wait_low_seconds, qp.estimated_wait_high_seconds)}`;
+		const total = qp.estimated_total_seconds ?? 0;
+		const text = total > 0 ? `${start}, result in ~${formatSeconds(total)}` : start;
+		return qp.assumption === 'scale_up' ? `${text}; no worker yet, counts on the autoscaler` : text;
 	}
 
 	function fmtTime(t: string | undefined): string | undefined {
@@ -523,6 +537,52 @@
 				{/if}
 			</Panel>
 		</div>
+
+		{#if showAttempts}
+			<Panel title="Attempts" flush>
+				{#snippet titleExtra()}
+					<Badge tone="outline">{t.timings?.attempts_count ?? attempts.length}</Badge>
+				{/snippet}
+				<div class="overflow-x-auto">
+					<table class="rq-table">
+						<thead>
+							<tr>
+								<th class="w-10">#</th>
+								<th>Outcome</th>
+								<th>Started</th>
+								<th class="text-right">Run</th>
+								<th>Worker</th>
+								<th>Error</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each attempts as a, i (i)}
+								{@const o = outcomeLabel[a.outcome] ?? { label: a.outcome, tone: 'neutral' as Tone }}
+								<tr>
+									<td class="tabular-nums text-fg-subtle">{i + 1}</td>
+									<td><Badge tone={o.tone}>{o.label}</Badge></td>
+									<td class="text-fg-muted whitespace-nowrap" title={a.started_at ? formatDateTime(a.started_at) : undefined}>
+										{a.started_at ? formatRelativeTime(a.started_at) : '-'}
+									</td>
+									<td class="text-right tabular-nums">{formatSeconds(a.run_seconds)}</td>
+									<td class="whitespace-nowrap">
+										{#if a.worker}
+											<a href="{base}/workers/{encodeURIComponent(a.worker)}" class="text-fg-muted hover:text-fg transition-colors">{a.worker}</a>
+										{:else}
+											-
+										{/if}
+									</td>
+									<td class="max-w-[360px] truncate {a.error ? 'text-error-300' : 'text-fg-faint'}" title={a.error}>{a.error || '-'}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+				{#if (t.timings?.attempts_count ?? 0) > attempts.length}
+					<p class="px-4 py-2 text-xs text-fg-subtle">Only the first {attempts.length} attempts are kept.</p>
+				{/if}
+			</Panel>
+		{/if}
 
 		<div class="grid grid-cols-1 lg:grid-cols-2 gap-4 md:gap-6 items-start">
 			<Panel title="Execution">

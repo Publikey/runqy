@@ -555,7 +555,9 @@ func printQueuePosition(pos *eta.Position) {
 		if pos.EstimatedWaitLowSeconds != nil && pos.EstimatedWaitHighSeconds != nil {
 			low := time.Duration(*pos.EstimatedWaitLowSeconds * float64(time.Second)).Round(time.Second)
 			high := time.Duration(*pos.EstimatedWaitHighSeconds * float64(time.Second)).Round(time.Second)
-			fmt.Printf("             between ~%s and ~%s\n", low, high)
+			if low != high {
+				fmt.Printf("             between ~%s and ~%s\n", low, high)
+			}
 		}
 		if pos.Assumption == eta.AssumptionScaleUp {
 			fmt.Println("             no worker yet: counts on the machine the autoscaler is bringing up")

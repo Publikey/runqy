@@ -4,6 +4,7 @@ import { markReachable, markUnreachable } from '$lib/stores/live';
 import type {
 	Queue,
 	QueueInfo,
+	QueueTimings,
 	Task,
 	TaskListResponse,
 	TaskState,
@@ -542,6 +543,14 @@ export class TaskNotFoundError extends Error {
 		super(`Task ${id} not found`);
 		this.name = 'TaskNotFoundError';
 	}
+}
+
+// Recent wait / run times, estimated wait of a new task and accuracy of the estimates,
+// per sub-queue. `queue` limits it to a parent queue or one sub-queue.
+export async function getQueueTimings(queue?: string): Promise<QueueTimings[]> {
+	const qs = queue ? `?queue=${encodeURIComponent(queue)}` : '';
+	const data = await fetchJson<{ queues: QueueTimings[] }>(`${BASE_URL}/queue_timings${qs}`);
+	return data.queues ?? [];
 }
 
 export async function getTaskAnyQueue(taskId: string): Promise<TaskDetail> {
