@@ -91,6 +91,10 @@ type Autoscaler struct {
 
 	events EventSink // optional: failures reported to alerting
 
+	// waitEstimate estimates the wait of a task enqueued now in a sub-queue (optional;
+	// set before Start). It feeds the estimated_wait trigger.
+	waitEstimate func(ctx context.Context, queue string) (time.Duration, bool)
+
 	stopOnce sync.Once
 	stopCh   chan struct{}
 	doneCh   chan struct{}
@@ -104,6 +108,12 @@ type EventSink interface {
 
 // SetEventSink registers where failures are reported. Call before Start.
 func (a *Autoscaler) SetEventSink(s EventSink) { a.events = s }
+
+// SetWaitEstimator provides the estimate behind the estimated_wait trigger. Call it
+// before Start.
+func (a *Autoscaler) SetWaitEstimator(f func(ctx context.Context, queue string) (time.Duration, bool)) {
+	a.waitEstimate = f
+}
 
 // reportFailure forwards a failure to the event sink, if any. It never blocks the loop
 // for long and never fails it.
@@ -334,6 +344,8 @@ func (a *Autoscaler) evaluateQueue(ctx context.Context, parent string, queue *qu
 	for _, inst := range live {
 		snap.instances = append(snap.instances, a.viewInstance(ctx, inst, byInstance[inst.InstanceID], stats.active, idleWatch, now))
 	}
+
+	a.recordBootTimes(ctx, parent, snap.instances, asc.BootTimeoutOrDefault(), now)
 
 	plan := decide(asc, snap)
 
@@ -909,6 +921,9 @@ type queueStatsResult struct {
 type subQueueLoad struct {
 	pending int
 	latency time.Duration
+	// estimatedWait is the estimated wait of a task enqueued now (see SetWaitEstimator).
+	estimatedWait time.Duration
+	hasEstimate   bool
 }
 
 // queueStats sums pending/active and takes the max latency across all sub-queues of a
@@ -933,7 +948,33 @@ func (a *Autoscaler) queueStats(ctx context.Context, parent string) queueStatsRe
 			infos = append(infos, info)
 		}
 	}
-	return aggregateQueueStats(infos)
+	out := aggregateQueueStats(infos)
+	if a.waitEstimate != nil && usesEstimatedWait(q.Deployment) {
+		for _, info := range infos {
+			if info.Paused {
+				continue
+			}
+			sub := info.Queue[strings.LastIndex(info.Queue, queueworker.SubQueueSeparator)+1:]
+			l := out.bySub[sub]
+			l.estimatedWait, l.hasEstimate = a.waitEstimate(ctx, info.Queue)
+			out.bySub[sub] = l
+		}
+	}
+	return out
+}
+
+// usesEstimatedWait reports whether the queue has an estimated_wait scale-up trigger: the
+// estimate is only computed for those.
+func usesEstimatedWait(d *queueworker.DeploymentConfig) bool {
+	if d == nil || d.Autoscale == nil {
+		return false
+	}
+	for _, t := range d.Autoscale.ScaleUp {
+		if t.Trigger == queueworker.TriggerEstimatedWait {
+			return true
+		}
+	}
+	return false
 }
 
 // aggregateQueueStats combines sub-queue statistics (see queueStats).

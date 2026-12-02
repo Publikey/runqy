@@ -15,6 +15,9 @@ const (
 	TriggerSchedule   = "schedule"    // cron-based pre-warm / forced shutdown
 	TriggerIdle       = "idle"        // worker idle for longer than a timeout
 	TriggerLatency    = "latency"     // oldest pending job older than max_latency
+	// TriggerEstimatedWait fires when a task enqueued now would wait longer than max_wait,
+	// as estimated from the pending tasks, the workers and the recent run times.
+	TriggerEstimatedWait = "estimated_wait"
 
 	// Phase 2 (parsed but not yet acted on by the autoscaler).
 	TriggerCostBudget = "cost_budget"
@@ -53,7 +56,8 @@ type ScaleTrigger struct {
 	Duration   string `yaml:"duration,omitempty" json:"duration,omitempty"`       // schedule scale_up: hold the target this long (Go duration)
 	Timeout    string `yaml:"timeout,omitempty" json:"timeout,omitempty"`         // idle (Go duration)
 	MaxLatency string `yaml:"max_latency,omitempty" json:"max_latency,omitempty"` // latency (Go duration)
-	// SubQueues limits no_workers, queue_depth and latency to these sub-queues (short
+	MaxWait    string `yaml:"max_wait,omitempty" json:"max_wait,omitempty"`       // estimated_wait (Go duration)
+	// SubQueues limits no_workers, queue_depth, latency and estimated_wait to these sub-queues (short
 	// names, e.g. ["premium"]). Empty means every sub-queue of the parent. On idle, only
 	// tasks of these sub-queues keep an instance from being scaled down (it is drained, so
 	// a task of another sub-queue it is running still finishes); this needs a worker that
@@ -206,9 +210,9 @@ func (a *AutoscaleConfig) ValidateSubQueues(known []string) error {
 func (t *ScaleTrigger) validate(scaleUp bool) error {
 	if len(t.SubQueues) > 0 {
 		switch t.Trigger {
-		case TriggerNoWorkers, TriggerQueueDepth, TriggerLatency, TriggerIdle:
+		case TriggerNoWorkers, TriggerQueueDepth, TriggerLatency, TriggerEstimatedWait, TriggerIdle:
 		default:
-			return fmt.Errorf("sub_queues is only valid on no_workers, queue_depth, latency and idle triggers")
+			return fmt.Errorf("sub_queues is only valid on no_workers, queue_depth, latency, estimated_wait and idle triggers")
 		}
 		seen := make(map[string]bool, len(t.SubQueues))
 		for _, sq := range t.SubQueues {
@@ -270,6 +274,13 @@ func (t *ScaleTrigger) validate(scaleUp bool) error {
 		}
 		if d, err := time.ParseDuration(t.MaxLatency); err != nil || d <= 0 {
 			return fmt.Errorf("trigger %q requires a positive max_latency duration (got %q)", t.Trigger, t.MaxLatency)
+		}
+	case TriggerEstimatedWait:
+		if !scaleUp {
+			return fmt.Errorf("trigger %q is only valid for scale_up", t.Trigger)
+		}
+		if d, err := time.ParseDuration(t.MaxWait); err != nil || d <= 0 {
+			return fmt.Errorf("trigger %q requires a positive max_wait duration (got %q)", t.Trigger, t.MaxWait)
 		}
 	case TriggerCostBudget:
 		// Phase 2: accepted in config but not yet enforced. Do not fail validation.

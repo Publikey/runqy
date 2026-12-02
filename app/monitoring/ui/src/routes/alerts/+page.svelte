@@ -14,6 +14,7 @@
 	const ruleLabels: Record<string, string> = {
 		no_workers: 'No workers',
 		latency: 'Latency',
+		estimated_wait: 'Estimated wait',
 		pending: 'Backlog',
 		worker_unhealthy: 'Unhealthy worker',
 		autoscale_failure: 'Autoscaling failure'
@@ -91,6 +92,7 @@
 				if (r.for?.trim()) rule.for = r.for.trim();
 				if (r.resolve_after?.trim()) rule.resolve_after = r.resolve_after.trim();
 				if (r.type === 'latency') rule.max_latency = r.max_latency?.trim();
+				if (r.type === 'estimated_wait') rule.max_wait = r.max_wait?.trim();
 				if (r.type === 'pending') rule.threshold = Number(r.threshold) || 0;
 				if (r.type === 'no_workers' && r.when_idle) rule.when_idle = true;
 				return rule;

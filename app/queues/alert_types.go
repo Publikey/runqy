@@ -12,6 +12,7 @@ const (
 	AlertNoWorkers        = "no_workers"        // no live worker serves the queue
 	AlertLatency          = "latency"           // oldest pending job older than max_latency
 	AlertPending          = "pending"           // more than threshold jobs pending
+	AlertEstimatedWait    = "estimated_wait"    // a task enqueued now would wait longer than max_wait (estimate)
 	AlertWorkerUnhealthy  = "worker_unhealthy"  // a worker serving the queue reports healthy=false (degraded)
 	AlertAutoscaleFailure = "autoscale_failure" // the autoscaler failed to provision an instance
 )
@@ -44,10 +45,11 @@ type AlertRule struct {
 	// resolved (Go duration, default 5m; "0" resolves at once).
 	ResolveAfter string `yaml:"resolve_after,omitempty" json:"resolve_after,omitempty"`
 	MaxLatency   string `yaml:"max_latency,omitempty" json:"max_latency,omitempty"` // latency
+	MaxWait      string `yaml:"max_wait,omitempty" json:"max_wait,omitempty"`       // estimated_wait
 	Threshold    int    `yaml:"threshold,omitempty" json:"threshold,omitempty"`     // pending
 	WhenIdle     bool   `yaml:"when_idle,omitempty" json:"when_idle,omitempty"`     // no_workers: also fire when nothing is pending
 	Disabled     bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`       // in a queue override: turn this rule type off
-	// SubQueues limits a queue's no_workers / latency / pending rule to the pending jobs of
+	// SubQueues limits a queue's no_workers / latency / pending / estimated_wait rule to the pending jobs of
 	// these sub-queues (short names); empty = the whole queue. It is how a queue leaves an
 	// idle-only (priority 0) sub-queue, whose backlog is expected, out of its alerts. Only
 	// allowed in a queue's own rules.
@@ -86,6 +88,12 @@ func (r AlertRule) MaxLatencyDuration() time.Duration {
 	return d
 }
 
+// MaxWaitDuration returns the estimated_wait rule threshold (0 when unset).
+func (r AlertRule) MaxWaitDuration() time.Duration {
+	d, _ := time.ParseDuration(r.MaxWait)
+	return d
+}
+
 // Validate checks one rule.
 func (r AlertRule) Validate() error {
 	if r.For != "" {
@@ -100,9 +108,9 @@ func (r AlertRule) Validate() error {
 	}
 	if len(r.SubQueues) > 0 {
 		switch r.Type {
-		case AlertNoWorkers, AlertLatency, AlertPending:
+		case AlertNoWorkers, AlertLatency, AlertPending, AlertEstimatedWait:
 		default:
-			return fmt.Errorf("rule %q: sub_queues only applies to no_workers, latency and pending rules", r.Type)
+			return fmt.Errorf("rule %q: sub_queues only applies to no_workers, latency, pending and estimated_wait rules", r.Type)
 		}
 		for _, sq := range r.SubQueues {
 			if strings.TrimSpace(sq) == "" {
@@ -118,6 +126,13 @@ func (r AlertRule) Validate() error {
 		}
 		if d, err := time.ParseDuration(r.MaxLatency); err != nil || d <= 0 {
 			return fmt.Errorf("rule %q requires a positive max_latency duration (got %q)", r.Type, r.MaxLatency)
+		}
+	case AlertEstimatedWait:
+		if r.Disabled {
+			return nil
+		}
+		if d, err := time.ParseDuration(r.MaxWait); err != nil || d <= 0 {
+			return fmt.Errorf("rule %q requires a positive max_wait duration (got %q)", r.Type, r.MaxWait)
 		}
 	case AlertPending:
 		if !r.Disabled && r.Threshold <= 0 {

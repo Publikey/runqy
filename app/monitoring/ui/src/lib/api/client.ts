@@ -4,6 +4,7 @@ import { markReachable, markUnreachable } from '$lib/stores/live';
 import type {
 	Queue,
 	QueueInfo,
+	QueueTimings,
 	Task,
 	TaskListResponse,
 	TaskState,
@@ -160,13 +161,6 @@ export async function getTaskById(qname: string, taskId: string): Promise<Task> 
 	throw new Error('Task not found');
 }
 
-export async function cancelTask(qname: string, taskId: string): Promise<void> {
-	await fetchJson(
-		`${BASE_URL}/queues/${encodeURIComponent(qname)}/active_tasks/${encodeURIComponent(taskId)}:cancel`,
-		{ method: 'POST' }
-	);
-}
-
 export async function deleteTask(qname: string, taskId: string, state: TaskState): Promise<void> {
 	await fetchJson(
 		`${BASE_URL}/queues/${encodeURIComponent(qname)}/${state}_tasks/${encodeURIComponent(taskId)}`,
@@ -181,9 +175,11 @@ export async function runTask(qname: string, taskId: string): Promise<void> {
 	);
 }
 
-export async function archiveTask(qname: string, taskId: string, state: TaskState): Promise<void> {
+// Cancels a task that has not started (pending, scheduled, retry): it is archived as
+// cancelled and kept for its ttl. A running task cannot be cancelled.
+export async function cancelTask(qname: string, taskId: string, state: TaskState): Promise<void> {
 	await fetchJson(
-		`${BASE_URL}/queues/${encodeURIComponent(qname)}/${state}_tasks/${encodeURIComponent(taskId)}:archive`,
+		`${BASE_URL}/queues/${encodeURIComponent(qname)}/${state}_tasks/${encodeURIComponent(taskId)}:cancel`,
 		{ method: 'POST' }
 	);
 }
@@ -195,9 +191,9 @@ export async function runAllScheduledTasks(qname: string): Promise<{ run_count: 
 	);
 }
 
-export async function archiveAllTasks(qname: string, state: TaskState): Promise<{ archived_count: number }> {
+export async function cancelAllTasks(qname: string, state: TaskState): Promise<{ archived_count: number }> {
 	return fetchJson(
-		`${BASE_URL}/queues/${encodeURIComponent(qname)}/${state}_tasks:archive_all`,
+		`${BASE_URL}/queues/${encodeURIComponent(qname)}/${state}_tasks:cancel_all`,
 		{ method: 'POST' }
 	);
 }
@@ -305,13 +301,13 @@ export async function batchDeleteTasks(
 	);
 }
 
-export async function batchArchiveTasks(
+export async function batchCancelTasks(
 	qname: string,
 	taskIds: string[],
 	state: TaskState
 ): Promise<{ archived_count: number; failed: string[] }> {
 	return fetchJson(
-		`${BASE_URL}/queues/${encodeURIComponent(qname)}/${state}_tasks:batch_archive`,
+		`${BASE_URL}/queues/${encodeURIComponent(qname)}/${state}_tasks:batch_cancel`,
 		{
 			method: 'POST',
 			body: JSON.stringify({ task_ids: taskIds })
@@ -542,6 +538,14 @@ export class TaskNotFoundError extends Error {
 		super(`Task ${id} not found`);
 		this.name = 'TaskNotFoundError';
 	}
+}
+
+// Recent wait / run times, estimated wait of a new task and accuracy of the estimates,
+// per sub-queue. `queue` limits it to a parent queue or one sub-queue.
+export async function getQueueTimings(queue?: string): Promise<QueueTimings[]> {
+	const qs = queue ? `?queue=${encodeURIComponent(queue)}` : '';
+	const data = await fetchJson<{ queues: QueueTimings[] }>(`${BASE_URL}/queue_timings${qs}`);
+	return data.queues ?? [];
 }
 
 export async function getTaskAnyQueue(taskId: string): Promise<TaskDetail> {

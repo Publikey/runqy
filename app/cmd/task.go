@@ -9,9 +9,12 @@ import (
 	"time"
 
 	"github.com/Publikey/runqy/client"
+	"github.com/Publikey/runqy/eta"
 	"github.com/Publikey/runqy/models"
 	queueworker "github.com/Publikey/runqy/queues"
+	"github.com/Publikey/runqy/taskcancel"
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
 	"github.com/spf13/cobra"
 )
 
@@ -78,7 +81,7 @@ var taskGetCmd = &cobra.Command{
 // taskCancelCmd cancels a task
 var taskCancelCmd = &cobra.Command{
 	Use:   "cancel <task_id>",
-	Short: "Cancel a running task",
+	Short: "Cancel a task that has not started",
 	Args:  cobra.ExactArgs(1),
 	RunE:  runTaskCancel,
 }
@@ -364,6 +367,10 @@ func runTaskGet(cmd *cobra.Command, args []string) error {
 	fmt.Printf("Retried:     %d\n", info.Retried)
 	fmt.Printf("Timeout:     %s\n", info.Timeout)
 	fmt.Printf("Deadline:    %s\n", formatTime(info.Deadline))
+	printTimings(localTimings(queueName, taskID, info.State.String()))
+	if info.State == asynq.TaskStatePending {
+		printQueuePosition(localQueuePosition(queueName, taskID))
+	}
 	fmt.Println()
 	fmt.Println("Payload:")
 	fmt.Println(prettyJSON(info.Payload))
@@ -400,6 +407,8 @@ func runTaskGetRemote(queueName, taskID string) error {
 	if info.Deadline != "" {
 		fmt.Printf("Deadline:    %s\n", info.Deadline)
 	}
+	printTimings(info.Timings)
+	printQueuePosition(info.QueuePosition)
 	fmt.Println()
 	fmt.Println("Payload:")
 	fmt.Println(prettyJSON(info.Payload))
@@ -423,29 +432,38 @@ func runTaskCancel(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	taskID := args[0]
+	report := func(already bool) {
+		if already {
+			fmt.Printf("Task '%s' was already cancelled.\n", taskID)
+			return
+		}
+		fmt.Printf("Task '%s' cancelled: it is archived and will not run.\n", taskID)
+	}
 
 	// Remote mode: use API client
 	if IsRemoteMode() {
-		apiClient := NewAPIClient()
-		if err := apiClient.CancelTask(taskID); err != nil {
+		already, err := NewAPIClient().CancelTask(taskID)
+		if err != nil {
 			return err
 		}
-		fmt.Printf("Task '%s' cancelled.\n", taskID)
+		report(already)
 		return nil
 	}
 
 	// Local mode: direct Redis access
-	inspector, err := getInspector()
+	redisAddr, err := models.BuildRedisConns(GetConfig())
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to connect to Redis: %w", err)
 	}
+	defer redisAddr.RDB.Close()
+	inspector := asynq.NewInspector(redisAddr.AsynqOpt)
 	defer inspector.Close()
 
-	if err := inspector.CancelProcessing(taskID); err != nil {
+	_, already, err := taskcancel.CancelByID(context.Background(), inspector, redisAddr.RDB, taskID, taskcancel.ByAdmin)
+	if err != nil {
 		return fmt.Errorf("failed to cancel task: %w", err)
 	}
-
-	fmt.Printf("Task '%s' cancelled.\n", taskID)
+	report(already)
 	return nil
 }
 
@@ -507,4 +525,127 @@ func prettyJSON(data []byte) string {
 		return string(data)
 	}
 	return "  " + string(pretty)
+}
+
+// localQueuePosition estimates a pending task's position with direct Redis access. The
+// database is only used for the queues' strict_priority setting: without it every queue
+// is treated as weighted.
+func localQueuePosition(queueName, taskID string) *eta.Position {
+	redisAddr, err := models.BuildRedisConns(GetConfig())
+	if err != nil {
+		return nil
+	}
+	defer redisAddr.RDB.Close()
+	var source eta.QueueSource
+	if pgDB, err := models.BuildPostgresDB(GetConfig()); err == nil {
+		defer pgDB.Close()
+		source = queueworker.NewStore(pgDB, redisAddr.RDB)
+	}
+	pos, err := eta.New(redisAddr.RDB, source).Estimate(context.Background(), queueName, taskID)
+	if err != nil {
+		return nil
+	}
+	return pos
+}
+
+// printQueuePosition prints where a pending task stands (nothing for nil).
+func printQueuePosition(pos *eta.Position) {
+	if pos == nil {
+		return
+	}
+	fmt.Printf("Position:    %d of %d in its sub-queue (exact)\n", pos.Position, pos.QueuePending)
+	if pos.EstimatedTasksAhead != nil {
+		fmt.Printf("Ahead:       ~%d task(s) across the queues sharing its workers (estimate)\n", *pos.EstimatedTasksAhead)
+	}
+	switch {
+	case pos.EstimatedWaitSeconds != nil:
+		wait := time.Duration(*pos.EstimatedWaitSeconds * float64(time.Second)).Round(time.Second)
+		total := time.Duration(*pos.EstimatedTotalSeconds * float64(time.Second)).Round(time.Second)
+		fmt.Printf("Est. wait:   ~%s before it starts, ~%s before its result (%d worker(s), %d slot(s))\n", wait, total, pos.Workers, pos.Slots)
+		if pos.EstimatedWaitLowSeconds != nil && pos.EstimatedWaitHighSeconds != nil {
+			low := time.Duration(*pos.EstimatedWaitLowSeconds * float64(time.Second)).Round(time.Second)
+			high := time.Duration(*pos.EstimatedWaitHighSeconds * float64(time.Second)).Round(time.Second)
+			if low != high {
+				fmt.Printf("             between ~%s and ~%s\n", low, high)
+			}
+		}
+		if pos.Assumption == eta.AssumptionScaleUp {
+			fmt.Println("             no worker yet: counts on the machine the autoscaler is bringing up")
+		}
+	case pos.Reason == eta.ReasonStarved:
+		fmt.Println("Est. wait:   unknown (higher-priority queues currently take all the capacity)")
+	case pos.Reason == eta.ReasonQueuePaused:
+		fmt.Println("Est. wait:   unknown (the queue is paused)")
+	case pos.Reason == eta.ReasonNoWorkers:
+		fmt.Println("Est. wait:   unknown (no live worker serves this queue)")
+	case pos.Reason == eta.ReasonNoDurationData:
+		fmt.Println("Est. wait:   unknown (no run time recorded yet for this queue)")
+	}
+}
+
+// localTimings reads a task's timings with direct Redis access.
+func localTimings(queueName, taskID, state string) *timings.Timings {
+	redisAddr, err := models.BuildRedisConns(GetConfig())
+	if err != nil {
+		return nil
+	}
+	defer redisAddr.RDB.Close()
+	t, err := timings.Read(context.Background(), redisAddr.RDB, queueName, taskID, state, timings.ClockFor(redisAddr.RDB).Now())
+	if err != nil {
+		return nil
+	}
+	return t
+}
+
+// printTimings prints the timings that were recorded (nothing for nil).
+func printTimings(t *timings.Timings) {
+	if t == nil {
+		return
+	}
+	at := func(label string, v *time.Time) {
+		if v != nil {
+			fmt.Printf("%-12s %s\n", label+":", v.Local().Format("2006-01-02 15:04:05"))
+		}
+	}
+	dur := func(label string, v *float64) {
+		if v != nil {
+			fmt.Printf("%-12s %s\n", label+":", time.Duration(*v*float64(time.Second)).Round(time.Millisecond))
+		}
+	}
+	at("Enqueued", t.EnqueuedAt)
+	if t.FirstStartedAt != nil && t.StartedAt != nil && !t.FirstStartedAt.Equal(*t.StartedAt) {
+		at("First start", t.FirstStartedAt)
+	}
+	at("Started", t.StartedAt)
+	if t.CancelledBy != "" {
+		at("Cancelled", t.CancelledAt)
+		fmt.Printf("%-12s %s\n", "  by:", t.CancelledBy)
+	} else {
+		at("Finished", t.FinishedAt)
+	}
+	dur("Pending", t.PendingSeconds)
+	if t.EstimatedWaitSeconds != nil {
+		dur("  estimated", t.EstimatedWaitSeconds)
+	}
+	dur("Run", t.RunSeconds)
+	dur("Total", t.TotalSeconds)
+	if t.Worker != "" {
+		fmt.Printf("%-12s %s\n", "Worker:", t.Worker)
+	}
+	if len(t.Attempts) > 1 || (len(t.Attempts) == 1 && t.Attempts[0].Error != "") {
+		fmt.Println("Attempts:")
+		for i, a := range t.Attempts {
+			line := fmt.Sprintf("  %d. %s, ran %s", i+1, a.Outcome, time.Duration(a.RunSeconds*float64(time.Second)).Round(time.Millisecond))
+			if a.Worker != "" {
+				line += " on " + a.Worker
+			}
+			if a.Error != "" {
+				line += ": " + a.Error
+			}
+			fmt.Println(line)
+		}
+		if t.AttemptsCount > len(t.Attempts) {
+			fmt.Printf("  ... %d more\n", t.AttemptsCount-len(t.Attempts))
+		}
+	}
 }

@@ -38,6 +38,8 @@ queues:
         - trigger: latency       # oldest premium job older than 2m -> one more worker
           max_latency: "2m"
           sub_queues: [premium]  # standard jobs may wait; omit to watch every sub-queue
+        - trigger: estimated_wait # a task enqueued now would wait more than 5m (estimate) -> one more worker
+          max_wait: "5m"
         - trigger: schedule      # pre-warm 2 workers on weekdays at 08:00, held for 10h
           cron: "0 8 * * 1-5"
           workers: 2

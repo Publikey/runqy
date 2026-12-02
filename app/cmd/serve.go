@@ -16,6 +16,7 @@ import (
 	"github.com/Publikey/runqy/autoscale"
 	"github.com/Publikey/runqy/autoscale/provider"
 	"github.com/Publikey/runqy/control"
+	"github.com/Publikey/runqy/eta"
 	_ "github.com/Publikey/runqy/docs"
 	"github.com/Publikey/runqy/health"
 	"github.com/Publikey/runqy/models"
@@ -25,6 +26,7 @@ import (
 	"github.com/Publikey/runqy/watcher"
 
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
 	"github.com/Publikey/runqy/third_party/asynq/metrics"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
@@ -248,6 +250,10 @@ func runServe(cmd *cobra.Command, args []string) {
 
 	redisClient := asynq.NewClient(redisAddr.AsynqOpt)
 	defer redisClient.Close()
+	// Tasks are timestamped on the Redis clock, the one workers measure waits and run
+	// times on: durations then do not depend on the clocks of the hosts.
+	redisClock := timings.ClockFor(redisAddr.RDB)
+	redisClient.SetNowFunc(redisClock.Now)
 
 	router.Use(func(c *gin.Context) {
 		c.Set("client", redisClient)
@@ -306,6 +312,19 @@ func runServe(cmd *cobra.Command, args []string) {
 	autoscaleInstanceStore := autoscale.NewStore(db)
 	autoScaler := autoscale.New(autoscaleInstanceStore, autoscaleProviderStore, qwStore, inspector, redisAddr.RDB, cfg)
 	autoScaler.SetEventSink(alerts.NewEventRecorder(redisAddr.RDB))
+
+	// Queue position and wait estimate of pending tasks (GET /queue/{id}, dashboard), also
+	// behind the estimated_wait alert rule and scale-up trigger. With no worker on a queue
+	// it counts on the machine the autoscaler is expected to bring.
+	estimator := eta.New(redisAddr.RDB, qwStore)
+	estimator.SetClock(redisClock)
+	estimator.SetScaleUpSource(autoScaler)
+	if err := prometheus.Register(eta.NewMetricsCollector(estimator, inspector.Queues)); err != nil {
+		if _, ok := err.(prometheus.AlreadyRegisteredError); !ok {
+			log.Fatalf("Failed to register queue timings metrics exporter: %v", err)
+		}
+	}
+	autoScaler.SetWaitEstimator(estimator.WaitOf)
 	autoScaler.Start()
 
 	// Initialize alerting: settings (DB, also fed by the YAML `alerts` block on load/reload)
@@ -314,7 +333,9 @@ func runServe(cmd *cobra.Command, args []string) {
 	api.SetAlertSettingsSink(alertSettingsStore.Save)
 	publicURL := os.Getenv("RUNQY_PUBLIC_URL")
 	alertsAPI := &alerts.API{Store: alertSettingsStore, Redis: redisAddr.RDB, Vault: vaultStore, PublicURL: publicURL}
-	alertEngine := alerts.NewEngine(health.NewCollector(qwStore, inspector, redisAddr.RDB), alertSettingsStore, redisAddr.RDB, vaultStore, publicURL)
+	healthCollector := health.NewCollector(qwStore, inspector, redisAddr.RDB)
+	healthCollector.SetWaitEstimator(estimator.WaitOf)
+	alertEngine := alerts.NewEngine(healthCollector, alertSettingsStore, redisAddr.RDB, vaultStore, publicURL)
 	alertEngine.Start()
 	controlAPI := &control.API{Redis: redisAddr.RDB, Queues: qwStore}
 	if debugMode {
@@ -337,6 +358,7 @@ func runServe(cmd *cobra.Command, args []string) {
 			DB:                     db,
 			VaultStore:             vaultStore,
 			QueueStore:             qwStore,
+			Estimator:              estimator,
 			AuthStore:              authStore,
 			AutoscaleStore:         autoscaleInstanceStore,
 			AutoscaleProviderStore: autoscaleProviderStore,
@@ -457,7 +479,7 @@ func runServe(cmd *cobra.Command, args []string) {
 		})
 	})
 
-	api.SetupAPI(router, qwStore, cfg.QueueWorkersDir, cfg, redisAddr.AsynqOpt)
+	api.SetupAPI(router, qwStore, cfg.QueueWorkersDir, cfg, redisAddr.AsynqOpt, estimator)
 	api.SetupVaultsAPI(router, vaultStore, cfg.APIKey)
 	api.SetupAutoscaleAPI(router, autoscaleInstanceStore, autoscaleProviderStore, redisAddr.RDB, cfg.APIKey)
 	api.SetupAlertsAPI(router, alertsAPI, cfg.APIKey)

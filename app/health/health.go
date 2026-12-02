@@ -30,8 +30,10 @@ type Worker struct {
 	Healthy    bool
 	Protected  bool
 	LastBeat   int64 // unix seconds
-	Active     int   // in-flight tasks; -1 when the worker does not report it (older workers)
-	LastTaskAt int64 // unix seconds of last task start/finish; 0 if none or not reported
+	// Concurrency is how many tasks the worker runs at once; 0 when not reported.
+	Concurrency int
+	Active      int   // in-flight tasks; -1 when the worker does not report it (older workers)
+	LastTaskAt  int64 // unix seconds of last task start/finish; 0 if none or not reported
 	// ByQueue is the same activity per full sub-queue name ("activity" field); nil when
 	// the worker does not report it (older workers).
 	ByQueue map[string]QueueActivity
@@ -62,6 +64,9 @@ func ParseWorker(id string, data map[string]string) Worker {
 	}
 	if lb, err := strconv.ParseInt(data["last_beat"], 10, 64); err == nil {
 		w.LastBeat = lb
+	}
+	if n, err := strconv.Atoi(data["concurrency"]); err == nil {
+		w.Concurrency = n
 	}
 	if n, err := strconv.Atoi(data["active"]); err == nil {
 		w.Active = n
@@ -130,7 +135,39 @@ type QueueHealth struct {
 type SubQueueLoad struct {
 	Pending int
 	Latency time.Duration
+	// EstimatedWait is the estimated wait of a task enqueued now; HasEstimate is false
+	// when it cannot be estimated (no worker, paused, no run time recorded yet) or when
+	// the collector has no estimator.
+	EstimatedWait time.Duration
+	HasEstimate   bool
 }
+
+// EstimatedWait returns the longest estimated wait among the whole queue's sub-queues, or
+// only the listed ones (short names). ok is false when none could be estimated.
+func (q QueueHealth) EstimatedWait(subQueues []string) (wait time.Duration, ok bool) {
+	consider := func(l SubQueueLoad) {
+		if l.HasEstimate {
+			ok = true
+			if l.EstimatedWait > wait {
+				wait = l.EstimatedWait
+			}
+		}
+	}
+	if len(subQueues) == 0 {
+		for _, l := range q.BySub {
+			consider(l)
+		}
+		return wait, ok
+	}
+	for _, name := range subQueues {
+		consider(q.BySub[name])
+	}
+	return wait, ok
+}
+
+// WaitEstimator estimates how long a task enqueued now in a sub-queue (full name) would
+// wait; ok is false when it cannot tell.
+type WaitEstimator func(ctx context.Context, queue string) (wait time.Duration, ok bool)
 
 // Load returns the pending count and oldest-pending age a rule looks at: the whole queue,
 // or only the listed sub-queues (short names). An unknown sub-queue counts as empty.
@@ -163,7 +200,11 @@ type Collector struct {
 	queues    QueueSource
 	inspector QueueInspector
 	workers   func(ctx context.Context) ([]Worker, error)
+	estimate  WaitEstimator // optional
 }
+
+// SetWaitEstimator makes Collect fill the estimated wait of each sub-queue.
+func (c *Collector) SetWaitEstimator(e WaitEstimator) { c.estimate = e }
 
 // NewCollector creates a Collector reading workers from rdb.
 func NewCollector(queues QueueSource, inspector QueueInspector, rdb *redis.Client) *Collector {
@@ -212,7 +253,11 @@ func (c *Collector) Collect(ctx context.Context, now time.Time) ([]QueueHealth, 
 			if qh.BySub == nil {
 				qh.BySub = map[string]SubQueueLoad{}
 			}
-			qh.BySub[short] = SubQueueLoad{Pending: info.Pending, Latency: info.Latency}
+			load := SubQueueLoad{Pending: info.Pending, Latency: info.Latency}
+			if c.estimate != nil && !info.Paused {
+				load.EstimatedWait, load.HasEstimate = c.estimate(ctx, full)
+			}
+			qh.BySub[short] = load
 			qh.Pending += info.Pending
 			qh.Active += info.Active
 			if info.Latency > qh.Latency {

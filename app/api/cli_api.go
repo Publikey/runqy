@@ -6,10 +6,12 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Publikey/runqy/eta"
 	"github.com/Publikey/runqy/models"
 	queueworker "github.com/Publikey/runqy/queues"
 	"github.com/gin-gonic/gin"
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -47,6 +49,8 @@ type TaskInfoResponse struct {
 	NextProcessAt string `json:"next_process_at,omitempty"`
 	CompletedAt   string `json:"completed_at,omitempty"`
 	Result        string `json:"result,omitempty"`
+	QueuePosition *eta.Position `json:"queue_position,omitempty"`
+	Timings       *timings.Timings `json:"timings,omitempty"`
 }
 
 // TaskListResponse is the response for listing tasks
@@ -55,7 +59,7 @@ type TaskListResponse struct {
 }
 
 // SetupCLIAPI sets up the CLI-specific API endpoints
-func SetupCLIAPI(r *gin.Engine, inspector *asynq.Inspector, store *queueworker.Store, apiKey string) {
+func SetupCLIAPI(r *gin.Engine, inspector *asynq.Inspector, store *queueworker.Store, apiKey string, estimator *eta.Estimator) {
 	api := r.Group("/api")
 	api.Use(Authorize(apiKey))
 
@@ -68,9 +72,9 @@ func SetupCLIAPI(r *gin.Engine, inspector *asynq.Inspector, store *queueworker.S
 
 	// Task endpoints
 	api.GET("/queues/:queue/tasks", listTasksHandler(inspector))
-	api.GET("/queues/:queue/tasks/:task_id", getTaskHandler(inspector))
+	api.GET("/queues/:queue/tasks/:task_id", getTaskHandler(inspector, estimator))
 	api.DELETE("/queues/:queue/tasks/:task_id", deleteTaskHandler(inspector))
-	api.POST("/tasks/:task_id/cancel", cancelTaskHandler(inspector))
+	api.POST("/tasks/:task_id/cancel", CancelTask(inspector))
 
 	// Additional endpoints for UI compatibility
 	api.GET("/queue_stats", queueStatsHandler(inspector))
@@ -304,7 +308,7 @@ func listTasksHandler(inspector *asynq.Inspector) gin.HandlerFunc {
 	}
 }
 
-func getTaskHandler(inspector *asynq.Inspector) gin.HandlerFunc {
+func getTaskHandler(inspector *asynq.Inspector, estimator *eta.Estimator) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		queueName := c.Param("queue")
 		taskID := c.Param("task_id")
@@ -339,6 +343,8 @@ func getTaskHandler(inspector *asynq.Inspector) gin.HandlerFunc {
 		if len(info.Result) > 0 {
 			resp.Result = string(info.Result)
 		}
+		resp.QueuePosition = queuePosition(c.Request.Context(), estimator, info)
+		resp.Timings = taskTimings(c, info)
 
 		c.JSON(http.StatusOK, resp)
 	}
@@ -363,19 +369,6 @@ func deleteTaskHandler(inspector *asynq.Inspector) gin.HandlerFunc {
 		}
 
 		c.JSON(http.StatusOK, gin.H{"message": "task deleted", "task_id": taskID})
-	}
-}
-
-func cancelTaskHandler(inspector *asynq.Inspector) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		taskID := c.Param("task_id")
-
-		if err := inspector.CancelProcessing(taskID); err != nil {
-			c.JSON(http.StatusInternalServerError, models.APIErrorResponse{Errors: []string{err.Error()}})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{"message": "task cancelled", "task_id": taskID})
 	}
 }
 

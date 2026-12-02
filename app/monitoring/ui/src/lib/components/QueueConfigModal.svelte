@@ -101,14 +101,16 @@
 	let preservedLimits = $state<QueueLimitsConfig | undefined>(undefined);
 	let loadingProviders = $state(false);
 
-	const scaleUpTypes: ScaleTriggerType[] = ['no_workers', 'queue_depth', 'latency', 'schedule'];
+	const scaleUpTypes: ScaleTriggerType[] = ['no_workers', 'queue_depth', 'latency', 'estimated_wait', 'schedule'];
 	const scaleDownTypes: ScaleTriggerType[] = ['idle', 'schedule'];
 
 	// Triggers that can watch only some sub-queues (empty list = every sub-queue).
-	const watchesSubQueues = (t: ScaleTriggerType) => t === 'no_workers' || t === 'queue_depth' || t === 'latency' || t === 'idle';
+	const watchesSubQueues = (t: ScaleTriggerType) =>
+		t === 'no_workers' || t === 'queue_depth' || t === 'latency' || t === 'estimated_wait' || t === 'idle';
 
 	// "premium, vip" -> ["premium", "vip"]; tolerates full names ("inference.premium").
-	const alertWatchesSubQueues = (t: AlertRule['type']) => t === 'no_workers' || t === 'latency' || t === 'pending';
+	const alertWatchesSubQueues = (t: AlertRule['type']) =>
+		t === 'no_workers' || t === 'latency' || t === 'estimated_wait' || t === 'pending';
 
 	function parseSubQueueList(v: string): string[] {
 		const names = v
@@ -320,6 +322,10 @@
 					error = 'latency scale-up triggers require a max latency (e.g. 5m)';
 					return;
 				}
+				if (t.trigger === 'estimated_wait' && !t.max_wait?.trim()) {
+					error = 'estimated_wait scale-up triggers require a max wait (e.g. 5m)';
+					return;
+				}
 				if (t.trigger === 'schedule') {
 					if (!t.cron?.trim()) {
 						error = 'schedule scale-up triggers require a cron expression';
@@ -346,6 +352,7 @@
 				const out: ScaleTrigger = { trigger: t.trigger };
 				if (t.trigger === 'queue_depth') out.threshold = t.threshold;
 				if (t.trigger === 'latency') out.max_latency = t.max_latency?.trim();
+				if (t.trigger === 'estimated_wait') out.max_wait = t.max_wait?.trim();
 				if (t.trigger === 'schedule') {
 					out.cron = t.cron?.trim();
 					if (t.workers !== undefined && t.workers !== null) out.workers = t.workers;
@@ -391,6 +398,10 @@
 					error = 'latency alert rules require a max latency (e.g. 10m)';
 					return;
 				}
+				if (r.type === 'estimated_wait' && !r.max_wait?.trim()) {
+					error = 'estimated wait alert rules require a max wait (e.g. 10m)';
+					return;
+				}
 				if (r.type === 'pending' && !(Number(r.threshold) > 0)) {
 					error = 'backlog alert rules require a positive threshold';
 					return;
@@ -407,6 +418,7 @@
 					if (r.for?.trim()) rule.for = r.for.trim();
 					if (r.resolve_after?.trim()) rule.resolve_after = r.resolve_after.trim();
 					if (r.type === 'latency') rule.max_latency = r.max_latency?.trim();
+					if (r.type === 'estimated_wait') rule.max_wait = r.max_wait?.trim();
 					if (r.type === 'pending') rule.threshold = Number(r.threshold);
 					if (r.type === 'no_workers' && r.when_idle) rule.when_idle = true;
 					if (alertWatchesSubQueues(r.type) && r.sub_queues?.length) rule.sub_queues = r.sub_queues;
@@ -776,6 +788,18 @@
 										{:else if trigger.trigger === 'latency'}
 											<Field label="Max Latency" for="{uid}-up{index}-lat" class="w-28">
 												<input id="{uid}-up{index}-lat" type="text" bind:value={trigger.max_latency} placeholder="5m" class="input w-full" disabled={loading} />
+											</Field>
+										{:else if trigger.trigger === 'estimated_wait'}
+											<Field label="Max Wait" for="{uid}-up{index}-wait" class="w-28">
+												<input
+													id="{uid}-up{index}-wait"
+													type="text"
+													bind:value={trigger.max_wait}
+													placeholder="5m"
+													title="Scale up when a task enqueued now would wait longer than this (estimate)"
+													class="input w-full"
+													disabled={loading}
+												/>
 											</Field>
 										{:else if trigger.trigger === 'schedule'}
 											<Field label="Cron" for="{uid}-up{index}-cron" class="flex-1 min-w-[120px]">

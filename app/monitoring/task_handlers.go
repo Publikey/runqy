@@ -1,6 +1,7 @@
 package monitoring
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"log"
@@ -12,6 +13,8 @@ import (
 	"github.com/gorilla/mux"
 
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
+	"github.com/redis/go-redis/v9"
 )
 
 // ****************************************************************************
@@ -24,7 +27,7 @@ type listActiveTasksResponse struct {
 	Stats *queueStateSnapshot `json:"stats"`
 }
 
-func newListActiveTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadFormatter) http.HandlerFunc {
+func newListActiveTasksHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspector, pf PayloadFormatter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		vars := mux.Vars(r)
 		qname := vars["qname"]
@@ -67,6 +70,14 @@ func newListActiveTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadFormatt
 			}
 		}
 
+		// runqy workers are not asynq servers: their start comes from the task's timings.
+		attachTimings(r.Context(), rc, qname, "active", activeTasks)
+		for _, t := range activeTasks {
+			if t.Started == "-" && t.Timings != nil && t.Timings.StartedAt != nil {
+				t.Started = t.Timings.StartedAt.Format(time.RFC3339)
+			}
+		}
+
 		resp := listActiveTasksResponse{
 			Tasks: activeTasks,
 			Stats: toQueueStateSnapshot(qinfo),
@@ -75,82 +86,12 @@ func newListActiveTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadFormatt
 	}
 }
 
-func newCancelActiveTaskHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		id := mux.Vars(r)["task_id"]
-		if err := inspector.CancelProcessing(id); err != nil {
-			writeJSONError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}
-}
 
-func newCancelAllActiveTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		const batchSize = 100
-		page := 1
-		qname := mux.Vars(r)["qname"]
-		for {
-			tasks, err := inspector.ListActiveTasks(qname, asynq.Page(page), asynq.PageSize(batchSize))
-			if err != nil {
-				writeJSONError(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			for _, t := range tasks {
-				if err := inspector.CancelProcessing(t.ID); err != nil {
-					writeJSONError(w, err.Error(), http.StatusInternalServerError)
-					return
-				}
-			}
-			if len(tasks) < batchSize {
-				break
-			}
-			page++
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}
-}
 
-type batchCancelTasksRequest struct {
-	TaskIDs []string `json:"task_ids"`
-}
 
-type batchCancelTasksResponse struct {
-	CanceledIDs []string `json:"canceled_ids"`
-	ErrorIDs    []string `json:"error_ids"`
-}
 
-func newBatchCancelActiveTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
 
-		var req batchCancelTasksRequest
-		if err := dec.Decode(&req); err != nil {
-			writeJSONError(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-
-		resp := batchCancelTasksResponse{
-			// avoid null in the json response
-			CanceledIDs: make([]string, 0),
-			ErrorIDs:    make([]string, 0),
-		}
-		for _, id := range req.TaskIDs {
-			if err := inspector.CancelProcessing(id); err != nil {
-				log.Printf("error: could not send cancelation signal to task %s", id)
-				resp.ErrorIDs = append(resp.ErrorIDs, id)
-			} else {
-				resp.CanceledIDs = append(resp.CanceledIDs, id)
-			}
-		}
-		writeResponseJSON(w, resp)
-	}
-}
-
-func newListPendingTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadFormatter) http.HandlerFunc {
+func newListPendingTasksHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspector, pf PayloadFormatter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		vars := mux.Vars(r)
 		qname := vars["qname"]
@@ -171,14 +112,16 @@ func newListPendingTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadFormat
 			// avoid nil for the tasks field in json output.
 			payload["tasks"] = make([]*pendingTask, 0)
 		} else {
-			payload["tasks"] = toPendingTasks(tasks, pf)
+			list := toPendingTasks(tasks, pf)
+			attachTimings(r.Context(), rc, qname, "pending", list)
+			payload["tasks"] = list
 		}
 		payload["stats"] = toQueueStateSnapshot(qinfo)
 		writeResponseJSON(w, payload)
 	}
 }
 
-func newListScheduledTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadFormatter) http.HandlerFunc {
+func newListScheduledTasksHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspector, pf PayloadFormatter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		vars := mux.Vars(r)
 		qname := vars["qname"]
@@ -199,14 +142,16 @@ func newListScheduledTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadForm
 			// avoid nil for the tasks field in json output.
 			payload["tasks"] = make([]*scheduledTask, 0)
 		} else {
-			payload["tasks"] = toScheduledTasks(tasks, pf)
+			list := toScheduledTasks(tasks, pf)
+			attachTimings(r.Context(), rc, qname, "scheduled", list)
+			payload["tasks"] = list
 		}
 		payload["stats"] = toQueueStateSnapshot(qinfo)
 		writeResponseJSON(w, payload)
 	}
 }
 
-func newListRetryTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadFormatter) http.HandlerFunc {
+func newListRetryTasksHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspector, pf PayloadFormatter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		vars := mux.Vars(r)
 		qname := vars["qname"]
@@ -227,14 +172,16 @@ func newListRetryTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadFormatte
 			// avoid nil for the tasks field in json output.
 			payload["tasks"] = make([]*retryTask, 0)
 		} else {
-			payload["tasks"] = toRetryTasks(tasks, pf)
+			list := toRetryTasks(tasks, pf)
+			attachTimings(r.Context(), rc, qname, "retry", list)
+			payload["tasks"] = list
 		}
 		payload["stats"] = toQueueStateSnapshot(qinfo)
 		writeResponseJSON(w, payload)
 	}
 }
 
-func newListArchivedTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadFormatter) http.HandlerFunc {
+func newListArchivedTasksHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspector, pf PayloadFormatter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		vars := mux.Vars(r)
 		qname := vars["qname"]
@@ -255,14 +202,16 @@ func newListArchivedTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadForma
 			// avoid nil for the tasks field in json output.
 			payload["tasks"] = make([]*archivedTask, 0)
 		} else {
-			payload["tasks"] = toArchivedTasks(tasks, pf)
+			list := toArchivedTasks(tasks, pf)
+			attachTimings(r.Context(), rc, qname, "archived", list)
+			payload["tasks"] = list
 		}
 		payload["stats"] = toQueueStateSnapshot(qinfo)
 		writeResponseJSON(w, payload)
 	}
 }
 
-func newListCompletedTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadFormatter, rf ResultFormatter) http.HandlerFunc {
+func newListCompletedTasksHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspector, pf PayloadFormatter, rf ResultFormatter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		vars := mux.Vars(r)
 		qname := vars["qname"]
@@ -282,7 +231,9 @@ func newListCompletedTasksHandlerFunc(inspector *asynq.Inspector, pf PayloadForm
 			// avoid nil for the tasks field in json output.
 			payload["tasks"] = make([]*completedTask, 0)
 		} else {
-			payload["tasks"] = toCompletedTasks(tasks, pf, rf)
+			list := toCompletedTasks(tasks, pf, rf)
+			attachTimings(r.Context(), rc, qname, "completed", list)
+			payload["tasks"] = list
 		}
 		payload["stats"] = toQueueStateSnapshot(qinfo)
 		writeResponseJSON(w, payload)
@@ -518,17 +469,6 @@ func writeResponseJSON(w http.ResponseWriter, resp interface{}) {
 	}
 }
 
-func newArchiveAllPendingTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		qname := mux.Vars(r)["qname"]
-		n, err := inspector.ArchiveAllPendingTasks(qname)
-		if err != nil {
-			writeJSONError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeResponseJSON(w, archiveAllTasksResponse{n})
-	}
-}
 
 func newArchiveAllAggregatingTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -543,29 +483,7 @@ func newArchiveAllAggregatingTasksHandlerFunc(inspector *asynq.Inspector) http.H
 	}
 }
 
-func newArchiveAllScheduledTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		qname := mux.Vars(r)["qname"]
-		n, err := inspector.ArchiveAllScheduledTasks(qname)
-		if err != nil {
-			writeJSONError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeResponseJSON(w, archiveAllTasksResponse{n})
-	}
-}
 
-func newArchiveAllRetryTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		qname := mux.Vars(r)["qname"]
-		n, err := inspector.ArchiveAllRetryTasks(qname)
-		if err != nil {
-			writeJSONError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeResponseJSON(w, archiveAllTasksResponse{n})
-	}
-}
 
 // request body used for all batch delete tasks endpoints.
 type batchDeleteTasksRequest struct {
@@ -743,5 +661,25 @@ func newGetTaskHandlerFunc(inspector *asynq.Inspector, pf PayloadFormatter, rf R
 		}
 
 		writeResponseJSON(w, toTaskInfo(info, pf, rf))
+	}
+}
+
+// attachTimings reads the recorded timings of a page of tasks of one queue (one HMGET per
+// task, pipelined). Best effort: on error the tasks are listed without them.
+func attachTimings[T interface{ base() *baseTask }](ctx context.Context, rc redis.UniversalClient, qname, state string, tasks []T) {
+	if rc == nil || len(tasks) == 0 {
+		return
+	}
+	now := timings.ClockFor(rc).Now()
+	pipe := rc.Pipeline()
+	cmds := make([]*redis.SliceCmd, len(tasks))
+	for i, t := range tasks {
+		cmds[i] = pipe.HMGet(ctx, taskHashKey(qname, t.base().ID), timings.ListFields...)
+	}
+	if _, err := pipe.Exec(ctx); err != nil {
+		return
+	}
+	for i, c := range cmds {
+		tasks[i].base().Timings = timings.Compute(timings.FieldMap(timings.ListFields, c.Val()), state, now)
 	}
 }

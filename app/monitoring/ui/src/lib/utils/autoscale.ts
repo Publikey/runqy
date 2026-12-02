@@ -21,6 +21,8 @@ export function describeTrigger(t: ScaleTrigger, direction: 'up' | 'down'): stri
 			return `pending ≥ ${t.threshold ?? '?'}` + subQueuesSuffix(t);
 		case 'latency':
 			return `latency > ${t.max_latency ?? '?'}` + subQueuesSuffix(t);
+		case 'estimated_wait':
+			return `estimated wait > ${t.max_wait ?? '?'}` + subQueuesSuffix(t);
 		case 'idle':
 			return `idle ${t.timeout ?? '?'}`;
 		case 'schedule':

@@ -5,18 +5,18 @@
 	import { page } from '$app/stores';
 	import { goto } from '$app/navigation';
 	import { base } from '$app/paths';
-	import type { TaskDetail, TaskState } from '$lib/api/types';
+	import type { QueuePosition, TaskDetail, TaskState } from '$lib/api/types';
 	import {
 		getTaskAnyQueue,
 		TaskNotFoundError,
 		cancelTask,
 		runTask,
-		archiveTask,
 		deleteTask
 	} from '$lib/api/client';
 	import { toaster } from '$lib/stores/toaster';
-	import { formatDateTime, formatRelativeTime, truncateId } from '$lib/utils/format';
+	import { formatDateTime, formatRelativeTime, formatSeconds, truncateId } from '$lib/utils/format';
 	import { taskStatus, type Tone } from '$lib/utils/status';
+	import { estimateWithRange, noEstimateText } from '$lib/utils/estimate';
 	import JsonViewer from '$lib/components/JsonViewer.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
 	import {
@@ -29,8 +29,10 @@
 		KeyValue,
 		MoreLink,
 		Shimmer,
-		Spinner
+		Spinner,
+		StatStrip
 	} from '$lib/components/ui';
+	import type { Stat } from '$lib/components/ui/StatStrip.svelte';
 	import type { KV } from '$lib/components/ui/KeyValue.svelte';
 	import {
 		Check,
@@ -40,7 +42,6 @@
 		RotateCw,
 		X,
 		Play,
-		Archive,
 		Trash2,
 		SearchX,
 		Copy
@@ -128,23 +129,19 @@
 
 	onDestroy(stopTimer);
 
-	async function act(action: 'cancel' | 'run' | 'archive' | 'delete') {
+	async function act(action: 'cancel' | 'run' | 'delete') {
 		if (!task) return;
 		const { queue, id, state } = task;
 		busy = action;
 		try {
 			switch (action) {
 				case 'cancel':
-					await cancelTask(queue, id);
-					toaster.success({ title: 'Cancel requested', description: 'The worker stops the task if it supports cancellation.' });
+					await cancelTask(queue, id, state);
+					toaster.success({ title: 'Task cancelled', description: 'It is archived and will not run.' });
 					break;
 				case 'run':
 					await runTask(queue, id);
 					toaster.success({ title: 'Task moved to pending', description: 'It runs as soon as a worker picks it up.' });
-					break;
-				case 'archive':
-					await archiveTask(queue, id, state);
-					toaster.success({ title: 'Task archived' });
 					break;
 				case 'delete':
 					await deleteTask(queue, id, state);
@@ -162,9 +159,9 @@
 	}
 
 	// Actions offered per state, matching the per-queue endpoints.
-	let canCancel = $derived(task?.state === 'active');
+	// Only a task that has not started can be cancelled: workers do not interrupt tasks.
+	let canCancel = $derived(task?.state === 'pending' || task?.state === 'scheduled' || task?.state === 'retry');
 	let canRun = $derived(task?.state === 'scheduled' || task?.state === 'retry' || task?.state === 'archived');
-	let canArchive = $derived(task?.state === 'pending' || task?.state === 'scheduled' || task?.state === 'retry');
 	let canDelete = $derived(!!task && task.state !== 'active');
 
 	// ---- Timeline ----
@@ -199,15 +196,17 @@
 			label: 'Pending',
 			status: s === 'scheduled' ? 'upcoming' : st('pending'),
 			tone: 'neutral',
-			time: t.pending_since,
-			timeLabel: 'Since'
+			time: t.pending_since ?? t.timings?.enqueued_at,
+			timeLabel: t.pending_since ? 'Since' : 'Enqueued',
+			note: s === 'pending' && t.queue_position ? `#${t.queue_position.position} of ${t.queue_position.queue_pending}` : undefined
 		});
 		steps.push({
 			key: 'active',
 			label: 'Active',
-			status: s === 'scheduled' ? 'upcoming' : st('active'),
+			// A task cancelled before it ran never went through this step.
+			status: s === 'scheduled' || (t.timings?.cancelled_by && !t.timings.first_started_at) ? 'upcoming' : st('active'),
 			tone: 'accent',
-			time: t.worker?.started,
+			time: t.worker?.started ?? t.timings?.started_at,
 			timeLabel: 'Started',
 			note: t.retried > 0 ? `attempt ${t.retried + 1}` : undefined
 		});
@@ -225,7 +224,19 @@
 		if (s === 'completed') {
 			steps.push({ key: 'final', label: 'Completed', status: 'current', tone: 'success', time: t.completed_at, timeLabel: 'At' });
 		} else if (s === 'archived') {
-			steps.push({ key: 'final', label: 'Archived', status: 'current', tone: 'danger', time: t.last_failed_at, timeLabel: 'Failed' });
+			if (t.timings?.cancelled_by) {
+				steps.push({
+					key: 'final',
+					label: 'Cancelled',
+					status: 'current',
+					tone: 'warning',
+					time: t.timings.cancelled_at ?? t.last_failed_at,
+					timeLabel: 'At',
+					note: `by ${t.timings.cancelled_by}`
+				});
+			} else {
+				steps.push({ key: 'final', label: 'Archived', status: 'current', tone: 'danger', time: t.last_failed_at, timeLabel: 'Failed' });
+			}
 		} else {
 			steps.push({ key: 'final', label: 'Completed / Archived', status: 'upcoming', tone: 'neutral' });
 		}
@@ -233,6 +244,53 @@
 	}
 
 	let steps = $derived(task ? stepsFor(task) : []);
+
+	// ---- Attempts ----
+
+	const outcomeLabel: Record<string, { label: string; tone: Tone }> = {
+		completed: { label: 'Completed', tone: 'success' },
+		retry: { label: 'Failed, retried', tone: 'warning' },
+		failed: { label: 'Failed', tone: 'danger' },
+		pending_timeout: { label: 'Waited too long', tone: 'danger' },
+		lease_expired: { label: 'Worker lost', tone: 'warning' }
+	};
+
+	// Worth a panel once there is something a single line does not say: several attempts, or one that failed.
+	let attempts = $derived(task?.timings?.attempts ?? []);
+	let showAttempts = $derived(attempts.length > 1 || attempts.some((a) => a.outcome !== 'completed'));
+
+	// ---- Timings ----
+
+	/** Pending / run / total; a step still in progress is marked as counting. */
+	let timingStats = $derived.by((): Stat[] => {
+		const tm = task?.timings;
+		if (!task || !tm) return [];
+		const done = task.state === 'completed' || task.state === 'archived';
+		const stats: Stat[] = [
+			{
+				label: task.state === 'pending' ? 'Pending (so far)' : 'Pending',
+				value: formatSeconds(tm.pending_seconds),
+				hint:
+					tm.estimated_wait_seconds !== undefined
+						? `estimated ${formatSeconds(tm.estimated_wait_seconds)} at enqueue`
+						: 'waiting for a worker'
+			},
+			{
+				label: task.state === 'active' ? 'Run (so far)' : 'Run',
+				value: formatSeconds(tm.run_seconds),
+				hint: task.retried > 0 ? 'all attempts' : undefined
+			}
+		];
+		if (task.retried > 0 && tm.last_run_seconds !== undefined) {
+			stats.push({ label: 'Last attempt', value: formatSeconds(tm.last_run_seconds), hint: 'latest run alone' });
+		}
+		stats.push({
+			label: done ? 'Total' : 'Total (so far)',
+			value: formatSeconds(tm.total_seconds),
+			hint: done ? 'enqueue to end' : 'since enqueue'
+		});
+		return stats;
+	});
 
 	const markerTone: Record<Tone, string> = {
 		neutral: 'border-line-strong text-fg bg-raised',
@@ -253,7 +311,7 @@
 		if (step.status === 'upcoming') return Circle;
 		if (step.key === 'retry') return RotateCw;
 		if (step.key === 'scheduled') return Clock;
-		if (step.key === 'final') return step.tone === 'danger' ? X : Check;
+		if (step.key === 'final') return step.tone === 'success' ? Check : X;
 		return CircleDot;
 	}
 
@@ -268,6 +326,16 @@
 		const s = n % 60;
 		const parts = [d && `${d}d`, h && `${h}h`, m && `${m}m`, s && `${s}s`].filter(Boolean);
 		return parts.slice(0, 2).join(' ');
+	}
+
+	function waitText(qp: QueuePosition): string {
+		if (qp.estimated_wait_seconds === null) return qp.reason ? `Unknown: ${noEstimateText[qp.reason]}` : 'Unknown';
+		const wait = qp.estimated_wait_seconds;
+		const start =
+			Math.round(wait) <= 0 ? 'Starts now' : `Starts in ${estimateWithRange(wait, qp.estimated_wait_low_seconds, qp.estimated_wait_high_seconds)}`;
+		const total = qp.estimated_total_seconds ?? 0;
+		const text = total > 0 ? `${start}, result in ~${formatSeconds(total)}` : start;
+		return qp.assumption === 'scale_up' ? `${text}; no worker yet, counts on the autoscaler` : text;
 	}
 
 	function fmtTime(t: string | undefined): string | undefined {
@@ -290,6 +358,21 @@
 		if (!task) return [];
 		const t = task;
 		const items: KV[] = [];
+		const qp = t.state === 'pending' ? t.queue_position : undefined;
+		if (qp) {
+			items.push({ label: 'Position in sub-queue', value: `${qp.position} of ${qp.queue_pending}` });
+			if (qp.estimated_tasks_ahead !== null) {
+				items.push({ label: 'Tasks ahead (estimate)', value: `~${qp.estimated_tasks_ahead}, all queues of its workers` });
+			}
+			items.push({ label: 'Estimated wait', value: waitText(qp) });
+		}
+		const tm = t.timings;
+		if (tm?.enqueued_at) items.push({ label: 'Enqueued', value: fmtTime(tm.enqueued_at) });
+		if (tm?.first_started_at && tm.first_started_at !== tm.started_at) {
+			items.push({ label: 'First started', value: fmtTime(tm.first_started_at) });
+		}
+		if (tm?.started_at && !t.worker?.started) items.push({ label: 'Started', value: fmtTime(tm.started_at) });
+		if (tm?.finished_at) items.push({ label: 'Finished', value: fmtTime(tm.finished_at) });
 		if (t.state === 'active') {
 			items.push(t.worker ? { label: 'Worker', render: workerLink } : { label: 'Worker', value: 'Not reported by the worker' });
 			if (t.worker?.started) items.push({ label: 'Started', value: fmtTime(t.worker.started) });
@@ -356,14 +439,17 @@
 		{#snippet actions()}
 			{#if task}
 				<Button variant="ghost" size="sm" icon={Copy} onclick={copyId}>Copy ID</Button>
-				{#if canCancel}
-					<Button variant="secondary" icon={X} loading={busy === 'cancel'} onclick={() => act('cancel')}>Cancel</Button>
-				{/if}
 				{#if canRun}
 					<Button variant="secondary" icon={Play} loading={busy === 'run'} onclick={() => act('run')}>Run now</Button>
 				{/if}
-				{#if canArchive}
-					<Button variant="ghost" icon={Archive} loading={busy === 'archive'} onclick={() => act('archive')}>Archive</Button>
+				{#if canCancel}
+					<Button
+						variant="ghost"
+						icon={X}
+						title="Archive the task without running it. It stays readable until its TTL."
+						loading={busy === 'cancel'}
+						onclick={() => act('cancel')}>Cancel</Button
+					>
 				{/if}
 				{#if canDelete}
 					<Button variant="ghost" icon={Trash2} class="rq-btn-danger-hover" loading={busy === 'delete'} onclick={() => (confirmDelete = true)}>
@@ -431,9 +517,21 @@
 					</li>
 				{/each}
 			</ol>
+			{#if timingStats.length > 0}
+				<div class="mt-4 border-t border-line-subtle pt-4">
+					<StatStrip items={timingStats} mobileColumns={3} />
+				</div>
+			{/if}
 		</Panel>
 
-		{#if t.error_message}
+		{#if t.timings?.cancelled_by && t.state === 'archived'}
+			<Callout tone="warning" title="Cancelled before it ran">
+				<p>
+					Cancelled by {t.timings.cancelled_by === 'client' ? 'a client (API key)' : 'an admin (admin key, CLI or dashboard)'}
+					{#if t.timings.cancelled_at}{fmtTime(t.timings.cancelled_at)}{/if}. It was archived without running and is kept until its TTL.
+				</p>
+			</Callout>
+		{:else if t.error_message}
 			<Callout tone="danger" title={t.state === 'archived' ? 'Failed' : 'Last error'}>
 				<p class="whitespace-pre-wrap">{t.error_message}</p>
 				{#if t.last_failed_at}
@@ -456,6 +554,52 @@
 				{/if}
 			</Panel>
 		</div>
+
+		{#if showAttempts}
+			<Panel title="Attempts" flush>
+				{#snippet titleExtra()}
+					<Badge tone="outline">{t.timings?.attempts_count ?? attempts.length}</Badge>
+				{/snippet}
+				<div class="overflow-x-auto">
+					<table class="rq-table">
+						<thead>
+							<tr>
+								<th class="w-10">#</th>
+								<th>Outcome</th>
+								<th>Started</th>
+								<th class="text-right">Run</th>
+								<th>Worker</th>
+								<th>Error</th>
+							</tr>
+						</thead>
+						<tbody>
+							{#each attempts as a, i (i)}
+								{@const o = outcomeLabel[a.outcome] ?? { label: a.outcome, tone: 'neutral' as Tone }}
+								<tr>
+									<td class="tabular-nums text-fg-subtle">{i + 1}</td>
+									<td><Badge tone={o.tone}>{o.label}</Badge></td>
+									<td class="text-fg-muted whitespace-nowrap" title={a.started_at ? formatDateTime(a.started_at) : undefined}>
+										{a.started_at ? formatRelativeTime(a.started_at) : '-'}
+									</td>
+									<td class="text-right tabular-nums">{formatSeconds(a.run_seconds)}</td>
+									<td class="whitespace-nowrap">
+										{#if a.worker}
+											<a href="{base}/workers/{encodeURIComponent(a.worker)}" class="text-fg-muted hover:text-fg transition-colors">{a.worker}</a>
+										{:else}
+											-
+										{/if}
+									</td>
+									<td class="max-w-[360px] truncate {a.error ? 'text-error-300' : 'text-fg-faint'}" title={a.error}>{a.error || '-'}</td>
+								</tr>
+							{/each}
+						</tbody>
+					</table>
+				</div>
+				{#if (t.timings?.attempts_count ?? 0) > attempts.length}
+					<p class="px-4 py-2 text-xs text-fg-subtle">Only the first {attempts.length} attempts are kept.</p>
+				{/if}
+			</Panel>
+		{/if}
 
 		<div class="grid grid-cols-1 lg:grid-cols-2 gap-4 md:gap-6 items-start">
 			<Panel title="Execution">

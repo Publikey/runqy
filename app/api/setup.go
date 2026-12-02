@@ -8,6 +8,7 @@ import (
 	"github.com/Publikey/runqy/autoscale/provider"
 	"github.com/Publikey/runqy/config"
 	"github.com/Publikey/runqy/control"
+	"github.com/Publikey/runqy/eta"
 	queueworker "github.com/Publikey/runqy/queues"
 	"github.com/Publikey/runqy/third_party/asynq"
 	"github.com/Publikey/runqy/vaults"
@@ -28,23 +29,24 @@ func GetVaultStore() *vaults.Store {
 	return globalVaultStore
 }
 
-func SetupAPI(r *gin.Engine, qwStore *queueworker.Store, qwConfigDir string, cfg *config.Config, redisOpt asynq.RedisClientOpt) {
+func SetupAPI(r *gin.Engine, qwStore *queueworker.Store, qwConfigDir string, cfg *config.Config, redisOpt asynq.RedisClientOpt, estimator *eta.Estimator) {
 	adminKey := cfg.APIKey
 	workerKey := cfg.WorkerAPIKey
 	clientKey := cfg.ClientAPIKey
 
 	// CLI API endpoints remain admin-only
 	inspector := asynq.NewInspector(redisOpt)
-	SetupCLIAPI(r, inspector, qwStore, adminKey)
+	SetupCLIAPI(r, inspector, qwStore, adminKey, estimator)
 
 	// ── Client routes ──────────────────────────────────────────────────────
 	// GET /:uuid is public (UUID acts as a capability token)
 	// POST /add and /add-batch require client (or admin) key
 	router_predict := r.Group("queue")
-	router_predict.GET("/:uuid", GetTaskStatus)
+	router_predict.GET("/:uuid", GetTaskStatus(estimator))
 	router_predict.Use(AuthorizeRoles(adminKey, workerKey, clientKey, RoleClient))
-	router_predict.POST("/add", AddTask(qwConfigDir, qwStore))
-	router_predict.POST("/add-batch", AddTaskBatch(qwConfigDir, qwStore))
+	router_predict.POST("/add", AddTask(qwConfigDir, qwStore, estimator))
+	router_predict.POST("/:uuid/cancel", CancelTask(inspector))
+	router_predict.POST("/add-batch", AddTaskBatch(qwConfigDir, qwStore, estimator))
 
 	// ── Worker routes ──────────────────────────────────────────────────────
 	// Worker registration requires worker (or admin) key

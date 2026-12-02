@@ -6,6 +6,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
 )
 
 // ****************************************************************************
@@ -235,6 +236,9 @@ func toTaskInfo(info *asynq.TaskInfo, pf PayloadFormatter, rf ResultFormatter) *
 }
 
 type baseTask struct {
+	// Timings is filled by the list handlers (see attachTimings).
+	Timings *timings.Timings `json:"timings,omitempty"`
+
 	ID        string `json:"id"`
 	Type      string `json:"type"`
 	Payload   string `json:"payload"`
@@ -243,6 +247,8 @@ type baseTask struct {
 	Retried   int    `json:"retried"`
 	LastError string `json:"error_message"`
 }
+
+func (b *baseTask) base() *baseTask { return b }
 
 type activeTask struct {
 	*baseTask

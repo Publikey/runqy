@@ -2,9 +2,10 @@
 	import { onMount, onDestroy } from 'svelte';
 	import { page } from '$app/stores';
 	import type { Snippet } from 'svelte';
-	import type { Task, TaskState, QueueConfigDetail, AutoscaleConfig } from '$lib/api/types';
+	import type { Task, TaskState, QueueConfigDetail, AutoscaleConfig, QueueTimings } from '$lib/api/types';
 	import {
 		getQueueInfo,
+		getQueueTimings,
 		getQueueConfig,
 		getTasks,
 		pauseQueue,
@@ -12,28 +13,29 @@
 		deleteTask,
 		cancelTask,
 		runTask,
-		archiveTask,
 		deleteAllTasks,
-		archiveAllTasks,
+		cancelAllTasks,
 		runAllRetryTasks,
 		runAllArchivedTasks,
 		batchDeleteTasks,
-		batchArchiveTasks,
+		batchCancelTasks,
 		batchRunTasks
 	} from '$lib/api/client';
 	import { settings } from '$lib/stores/settings';
-	import { formatNumber, formatBytes, formatDateTime, formatRelativeTime } from '$lib/utils/format';
+	import { formatNumber, formatBytes, formatDateTime, formatRelativeTime, formatSeconds } from '$lib/utils/format';
+	import { estimateWithRange, noEstimateText } from '$lib/utils/estimate';
 	import { base } from '$app/paths';
 	import { workersStore } from '$lib/stores/workers';
 	import { parseWorkerQueues } from '$lib/utils/workerQueues';
 	import { parseQueueName } from '$lib/utils/queueGrouping';
 	import TaskTable from '$lib/components/TaskTable.svelte';
 	import ConfirmDialog from '$lib/components/ConfirmDialog.svelte';
-	import { Callout, PageHeader, Panel, Button, Badge, KeyValue, Tabs, MoreLink } from '$lib/components/ui';
+	import { Callout, PageHeader, Panel, Button, Badge, KeyValue, Tabs, MoreLink, StatStrip } from '$lib/components/ui';
+	import type { Stat } from '$lib/components/ui/StatStrip.svelte';
 	import { queueStatus, workerState, workerStatus, instanceStatus, countClass } from '$lib/utils/status';
 	import { autoscaleStore } from '$lib/stores/autoscale';
 	import { describeInstance, describeTrigger, formatUntil, isActiveInstance } from '$lib/utils/autoscale';
-	import { Play, Pause, Archive, Trash2, ChevronLeft, ChevronRight, TriangleAlert } from '@lucide/svelte';
+	import { Play, Pause, X, Trash2, ChevronLeft, ChevronRight, TriangleAlert } from '@lucide/svelte';
 
 	let qname = $derived(decodeURIComponent($page.params.qname ?? ''));
 
@@ -88,7 +90,7 @@
 	);
 
 	let canBulkRun = $derived(activeTab === 'retry' || activeTab === 'archived');
-	let canBulkArchive = $derived(activeTab === 'pending' || activeTab === 'retry');
+	let canBulkCancel = $derived(activeTab === 'pending' || activeTab === 'retry');
 	let canBulkDelete = $derived(activeTab !== 'active');
 
 	async function loadQueueInfo() {
@@ -98,6 +100,45 @@
 			error = e instanceof Error ? e.message : 'Failed to load queue info';
 		}
 	}
+
+	// Recent wait / run times of this sub-queue and what a task enqueued now should expect.
+	let queueTimings = $state<QueueTimings | null>(null);
+
+	async function loadQueueTimings() {
+		try {
+			queueTimings = (await getQueueTimings(qname)).find((t) => t.queue === qname) ?? null;
+		} catch {
+			// Secondary information: the page works without it.
+		}
+	}
+
+	let timingStats = $derived.by((): Stat[] => {
+		const tm = queueTimings;
+		if (!tm) return [];
+		const dist = (d: QueueTimings['wait']) =>
+			d ? { value: formatSeconds(d.p50_seconds), hint: `p95 ${formatSeconds(d.p95_seconds)} · ${d.samples} tasks` } : { value: '-', hint: 'no task yet' };
+		const now =
+			tm.estimated_wait_seconds !== null
+				? {
+						value: estimateWithRange(tm.estimated_wait_seconds, tm.estimated_wait_low_seconds, tm.estimated_wait_high_seconds),
+						hint: tm.assumption === 'scale_up' ? 'counts on the autoscaler' : 'for a task enqueued now'
+					}
+				: { value: '-', hint: tm.estimated_wait_reason ? noEstimateText[tm.estimated_wait_reason] : 'for a task enqueued now' };
+		const acc = tm.estimate_accuracy;
+		return [
+			{ label: 'Wait (median)', ...dist(tm.wait) },
+			{ label: 'Run (median)', ...dist(tm.run) },
+			{ label: 'Estimated wait', ...now },
+			{ label: 'Arrivals', value: `${tm.arrivals_per_minute.toFixed(1)}/min`, hint: 'last 10 minutes' },
+			{
+				label: 'Estimate error',
+				value: acc ? `±${formatSeconds(acc.median_abs_error_seconds)}` : '-',
+				hint: acc
+					? `${acc.mean_error_seconds < 0 ? 'optimistic' : 'pessimistic'} by ${formatSeconds(Math.abs(acc.mean_error_seconds))} on average · ${acc.samples} tasks`
+					: 'no estimated task has started yet'
+			}
+		];
+	});
 
 	async function loadTasks() {
 		loading = true;
@@ -132,7 +173,7 @@
 	}
 
 	async function loadData() {
-		await Promise.all([loadQueueInfo(), workersStore.fetch(), queueAutoscale ? autoscaleStore.fetch() : null]);
+		await Promise.all([loadQueueInfo(), loadQueueTimings(), workersStore.fetch(), queueAutoscale ? autoscaleStore.fetch() : null]);
 		updateCountsFromQueueInfo();
 	}
 
@@ -259,13 +300,10 @@
 		try {
 			switch (action) {
 				case 'cancel':
-					await cancelTask(qname, taskId);
+					await cancelTask(qname, taskId, activeTab);
 					break;
 				case 'run':
 					await runTask(qname, taskId);
-					break;
-				case 'archive':
-					await archiveTask(qname, taskId, activeTab);
 					break;
 				case 'delete':
 					await deleteTask(qname, taskId, activeTab);
@@ -298,15 +336,15 @@
 		};
 	}
 
-	async function handleBulkArchive() {
+	async function handleBulkCancel() {
 		if (selectedIds.size === 0) return;
 		try {
-			await batchArchiveTasks(qname, Array.from(selectedIds), activeTab);
+			await batchCancelTasks(qname, Array.from(selectedIds), activeTab);
 			selectedIds = new Set();
 			await loadTasks();
 			await loadData();
 		} catch (e) {
-			console.error('Failed to archive tasks:', e);
+			console.error('Failed to cancel tasks:', e);
 		}
 	}
 
@@ -340,13 +378,13 @@
 		};
 	}
 
-	async function handleArchiveAll() {
+	async function handleCancelAll() {
 		try {
-			await archiveAllTasks(qname, activeTab);
+			await cancelAllTasks(qname, activeTab);
 			await loadTasks();
 			await loadData();
 		} catch (e) {
-			console.error('Failed to archive all tasks:', e);
+			console.error('Failed to cancel all tasks:', e);
 		}
 	}
 
@@ -428,6 +466,13 @@
 			</ul>
 		{/if}
 	</Panel>
+
+	<!-- Recent timings of this sub-queue -->
+	{#if timingStats.length > 0}
+		<Panel title="Timings">
+			<StatStrip items={timingStats} mobileColumns={2} />
+		</Panel>
+	{/if}
 
 	<!-- Autoscaling of the parent queue -->
 	{#if queueAutoscale}
@@ -583,14 +628,15 @@
 						</Button>
 					{/if}
 
-					{#if canBulkArchive}
+					{#if canBulkCancel}
 						<Button
 							size="sm"
 							variant="ghost"
-							icon={Archive}
-							onclick={selectedIds.size > 0 ? handleBulkArchive : handleArchiveAll}
+							icon={X}
+							title="Archive without running. Tasks a worker has already picked keep running."
+							onclick={selectedIds.size > 0 ? handleBulkCancel : handleCancelAll}
 						>
-							{selectedIds.size > 0 ? 'Archive Selected' : 'Archive All'}
+							{selectedIds.size > 0 ? 'Cancel Selected' : 'Cancel All'}
 						</Button>
 					{/if}
 

@@ -55,6 +55,29 @@ func (s queueSnapshot) load(subQueues []string) (pending int, latency time.Durat
 	return pending, latency
 }
 
+// estimatedWait returns the longest estimated wait of a task enqueued now, over the whole
+// queue or only the sub-queues the trigger lists; known is false when none has an estimate.
+func (s queueSnapshot) estimatedWait(subQueues []string) (wait time.Duration, known bool) {
+	consider := func(l subQueueLoad) {
+		if l.hasEstimate {
+			known = true
+			if l.estimatedWait > wait {
+				wait = l.estimatedWait
+			}
+		}
+	}
+	if len(subQueues) == 0 {
+		for _, l := range s.subQueues {
+			consider(l)
+		}
+		return wait, known
+	}
+	for _, name := range subQueues {
+		consider(s.subQueues[name])
+	}
+	return wait, known
+}
+
 // cronFiredWithin reports whether the cron expression fired within the trailing window.
 func cronFiredWithin(expr string, window time.Duration, now time.Time) bool {
 	sched, err := queueworker.ParseCron(expr)
@@ -103,6 +126,16 @@ func decide(asc *queueworker.AutoscaleConfig, snap queueSnapshot) scalePlan {
 		case queueworker.TriggerLatency:
 			pending, latency := snap.load(t.SubQueues)
 			if d, err := time.ParseDuration(t.MaxLatency); err == nil && pending > 0 && latency > d {
+				desired = maxInt(desired, growth)
+			}
+		case queueworker.TriggerEstimatedWait:
+			// Without an estimate (no worker yet, no run time recorded) the trigger stays
+			// quiet: no_workers covers a queue nobody serves. Like latency it needs pending
+			// tasks: busy workers and an empty queue give a long estimate (the next task
+			// would wait for a slot) that must not rent a machine nobody waits for.
+			pending, _ := snap.load(t.SubQueues)
+			wait, known := snap.estimatedWait(t.SubQueues)
+			if d, err := time.ParseDuration(t.MaxWait); err == nil && pending > 0 && known && wait > d {
 				desired = maxInt(desired, growth)
 			}
 		case queueworker.TriggerSchedule:

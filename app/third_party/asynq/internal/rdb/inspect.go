@@ -1050,6 +1050,8 @@ else
 end
 redis.call("LPUSH", KEYS[2], ARGV[1])
 redis.call("HSET", KEYS[1], "state", "pending")
+-- runqy: a cancelled task that is run again is not cancelled anymore, whatever it ends as.
+redis.call("HDEL", KEYS[1], "cancelled_by", "cancelled_at_ms")
 return 1
 `)
 
@@ -1112,6 +1114,8 @@ local ids = redis.call("ZRANGE", KEYS[1], 0, -1)
 for _, id in ipairs(ids) do
 	redis.call("LPUSH", KEYS[2], id)
 	redis.call("HSET", ARGV[1] .. id, "state", "pending")
+	-- runqy: see runTaskCmd.
+	redis.call("HDEL", ARGV[1] .. id, "cancelled_by", "cancelled_at_ms")
 end
 redis.call("DEL", KEYS[1])
 return table.getn(ids)`)
@@ -2065,5 +2069,161 @@ func pendingSinceTime(v int64) time.Time {
 		return time.UnixMilli(v)
 	default: // seconds
 		return time.Unix(v, 0)
+	}
+}
+
+// ---- runqy: cancel a task that has not started ----
+
+// CancelResult is the outcome of CancelTask.
+type CancelResult int
+
+const (
+	CancelDone      CancelResult = iota // the task is now archived as cancelled
+	CancelAlready                       // it had been cancelled before: nothing changed
+	CancelNotFound                      // no such task in the queue
+	CancelRunning                       // a worker is running it (or just picked it)
+	CancelFinished                      // it is completed, or archived after failing
+	CancelUnsupported                   // it is in a state that cannot be cancelled (aggregating)
+)
+
+// neverExpireSeconds is the archived score offset of a task without ttl_archived: the
+// score is the time the entry becomes purgeable by the workers' janitor.
+const neverExpireSeconds = int64(100 * 365 * 24 * 3600)
+
+// cancelTaskCmd moves a pending, scheduled or retry task to archived, marked as cancelled.
+//
+// KEYS[1] -> asynq:{<qname>}:t:<task_id>
+// KEYS[2] -> asynq:{<qname>}:archived
+// --
+// ARGV[1] -> task id
+// ARGV[2] -> now (unix seconds)
+// ARGV[3] -> now (unix milliseconds, Redis clock)
+// ARGV[4] -> who cancelled ("client", "admin")
+// ARGV[5] -> the task message with the cancellation as its last error
+// ARGV[6] -> queue key prefix (asynq:{<qname>}:)
+// ARGV[7] -> ttl (seconds) for a task that carries no ttl_archived; 0 = never expires
+// ARGV[8] -> score offset of a task that never expires
+//
+// Output: 1 cancelled, 2 already cancelled, 0 not found, -1 running, -2 finished,
+// -3 cannot be cancelled in its state. On 1 the second value is the ttl applied (seconds).
+var cancelTaskCmd = redis.NewScript(`
+if redis.call("EXISTS", KEYS[1]) == 0 then
+	return {0, 0}
+end
+local state = redis.call("HGET", KEYS[1], "state")
+if state == "active" then
+	return {-1, 0}
+end
+if state == "archived" then
+	if redis.call("HEXISTS", KEYS[1], "cancelled_by") == 1 then
+		return {2, 0}
+	end
+	return {-2, 0}
+end
+if state == "completed" then
+	return {-2, 0}
+end
+if state == "pending" then
+	-- Not in the list although pending: a worker popped it and is about to run it.
+	if redis.call("LREM", ARGV[6] .. state, 1, ARGV[1]) == 0 then
+		return {-1, 0}
+	end
+elseif state == "scheduled" or state == "retry" then
+	if redis.call("ZREM", ARGV[6] .. state, ARGV[1]) == 0 then
+		return {-1, 0}
+	end
+else
+	return {-3, 0}
+end
+
+local ttl = tonumber(redis.call("HGET", KEYS[1], "ttl_archived"))
+if not ttl or ttl < 0 then
+	ttl = tonumber(ARGV[7])
+end
+local score = tonumber(ARGV[2]) + tonumber(ARGV[8])
+if ttl > 0 then
+	score = tonumber(ARGV[2]) + ttl
+end
+redis.call("ZADD", KEYS[2], score, ARGV[1])
+
+-- The time waited until now counts as pending time.
+local since = tonumber(redis.call("HGET", KEYS[1], "pending_since"))
+if state == "pending" and since and since > 0 then
+	local since_ms = since
+	if since > 1e15 then
+		since_ms = math.floor(since / 1e6)
+	elseif since < 1e12 then
+		since_ms = since * 1000
+	end
+	-- Recorded even when it is 0 (cancelled within the millisecond, or clocks a hair apart).
+	local waited = math.max(0, tonumber(ARGV[3]) - since_ms)
+	redis.call("HINCRBY", KEYS[1], "pending_ms", string.format("%d", waited))
+end
+redis.call("HDEL", KEYS[1], "pending_since")
+redis.call("HSET", KEYS[1],
+	"state", "archived",
+	"msg", ARGV[5],
+	"cancelled_by", ARGV[4],
+	"cancelled_at_ms", ARGV[3],
+	"finished_at_ms", ARGV[3])
+if ttl > 0 then
+	redis.call("EXPIRE", KEYS[1], ttl)
+end
+return {1, ttl}
+`)
+
+// CancelTask archives a task that has not started, marked as cancelled by `by` with
+// `reason` as its last error, so that whoever enqueued it can see why it never ran. The
+// task is kept for its ttl_archived (defaultTTL when it carries none; 0 = no expiry), like
+// a task archived by a worker. A running task is left alone: runqy workers cannot
+// interrupt a task.
+//
+// nowMs is the current time on the Redis clock. The returned duration is the ttl applied
+// (0 when the task does not expire or was not cancelled by this call).
+func (r *RDB) CancelTask(qname, id, by, reason string, nowMs int64, defaultTTL time.Duration) (CancelResult, time.Duration, error) {
+	var op errors.Op = "rdb.CancelTask"
+	ctx := context.Background()
+	key := base.TaskKey(qname, id)
+	raw, err := r.client.HGet(ctx, key, "msg").Result()
+	if err == redis.Nil {
+		return CancelNotFound, 0, nil
+	}
+	if err != nil {
+		return 0, 0, errors.E(op, errors.Unknown, err)
+	}
+	msg, err := base.DecodeMessage([]byte(raw))
+	if err != nil {
+		return 0, 0, errors.E(op, errors.Internal, fmt.Sprintf("cannot decode task message: %v", err))
+	}
+	msg.ErrorMsg = reason
+	msg.LastFailedAt = nowMs / 1000
+	encoded, err := base.EncodeMessage(msg)
+	if err != nil {
+		return 0, 0, errors.E(op, errors.Internal, fmt.Sprintf("cannot encode task message: %v", err))
+	}
+	res, err := cancelTaskCmd.Run(ctx, r.client,
+		[]string{key, base.ArchivedKey(qname)},
+		id, nowMs/1000, nowMs, by, encoded, base.QueueKeyPrefix(qname),
+		int64(defaultTTL.Seconds()), neverExpireSeconds,
+	).Int64Slice()
+	if err != nil {
+		return 0, 0, errors.E(op, errors.Unknown, err)
+	}
+	if len(res) != 2 {
+		return 0, 0, errors.E(op, errors.Internal, fmt.Sprintf("unexpected reply from cancelTaskCmd: %v", res))
+	}
+	switch res[0] {
+	case 1:
+		return CancelDone, time.Duration(res[1]) * time.Second, nil
+	case 2:
+		return CancelAlready, 0, nil
+	case 0:
+		return CancelNotFound, 0, nil
+	case -1:
+		return CancelRunning, 0, nil
+	case -2:
+		return CancelFinished, 0, nil
+	default:
+		return CancelUnsupported, 0, nil
 	}
 }

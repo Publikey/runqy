@@ -12,6 +12,7 @@ import (
 	asprovider "github.com/Publikey/runqy/autoscale/provider"
 	"github.com/Publikey/runqy/config"
 	"github.com/Publikey/runqy/control"
+	"github.com/Publikey/runqy/eta"
 	queueworker "github.com/Publikey/runqy/queues"
 	"github.com/Publikey/runqy/third_party/asynq"
 	"github.com/Publikey/runqy/vaults"
@@ -66,6 +67,9 @@ type Options struct {
 	//
 	// This field is optional.
 	QueueStore *queueworker.Store
+
+	// Estimator computes the queue position of pending tasks (optional).
+	Estimator *eta.Estimator
 
 	// AuthStore is the authentication store for admin user management.
 	//
@@ -195,50 +199,65 @@ func muxRouter(opts Options, rc redis.UniversalClient, inspector *asynq.Inspecto
 	api.HandleFunc("/queues/{qname}:resume", newResumeQueueHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}:restore", newRestoreQueueHandlerFunc(opts.QueueStore)).Methods("POST")
 
+	// Wait / run times per queue, estimated wait of a new task, accuracy of the estimates.
+	api.HandleFunc("/queue_timings", newQueueTimingsHandlerFunc(inspector, opts.Estimator)).Methods("GET")
+
 	// Queue Historical Stats endpoint.
 	api.HandleFunc("/queue_stats", newListQueueStatsHandlerFunc(inspector)).Methods("GET")
 
 	// Cross-queue task endpoints (Tasks page, live task page).
 	api.HandleFunc("/tasks", newListAllTasksHandlerFunc(rc, inspector, payloadFmt, resultFmt)).Methods("GET")
-	api.HandleFunc("/tasks/{task_id}", newGetTaskByIDHandlerFunc(rc, inspector, payloadFmt, resultFmt)).Methods("GET")
+	api.HandleFunc("/tasks/{task_id}", newGetTaskByIDHandlerFunc(rc, inspector, opts.Estimator, payloadFmt, resultFmt)).Methods("GET")
 
 	// Task endpoints.
-	api.HandleFunc("/queues/{qname}/active_tasks", newListActiveTasksHandlerFunc(inspector, payloadFmt)).Methods("GET")
-	api.HandleFunc("/queues/{qname}/active_tasks/{task_id}:cancel", newCancelActiveTaskHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/active_tasks:cancel_all", newCancelAllActiveTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/active_tasks:batch_cancel", newBatchCancelActiveTasksHandlerFunc(inspector)).Methods("POST")
+	api.HandleFunc("/queues/{qname}/active_tasks", newListActiveTasksHandlerFunc(rc, inspector, payloadFmt)).Methods("GET")
+	api.HandleFunc("/queues/{qname}/active_tasks/{task_id}:cancel", newRunningNotCancellableHandlerFunc()).Methods("POST")
+	api.HandleFunc("/queues/{qname}/active_tasks:cancel_all", newRunningNotCancellableHandlerFunc()).Methods("POST")
+	api.HandleFunc("/queues/{qname}/active_tasks:batch_cancel", newRunningNotCancellableHandlerFunc()).Methods("POST")
 
-	api.HandleFunc("/queues/{qname}/pending_tasks", newListPendingTasksHandlerFunc(inspector, payloadFmt)).Methods("GET")
+	api.HandleFunc("/queues/{qname}/pending_tasks", newListPendingTasksHandlerFunc(rc, inspector, payloadFmt)).Methods("GET")
 	api.HandleFunc("/queues/{qname}/pending_tasks/{task_id}", newDeleteTaskHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/pending_tasks:delete_all", newDeleteAllPendingTasksHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/pending_tasks:batch_delete", newBatchDeleteTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/pending_tasks/{task_id}:archive", newArchiveTaskHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/pending_tasks:archive_all", newArchiveAllPendingTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/pending_tasks:batch_archive", newBatchArchiveTasksHandlerFunc(inspector)).Methods("POST")
+	// Cancel a task that has not started: archived as cancelled, kept for its ttl_archived.
+	// ":archive" is the name these routes had when they archived without a reason.
+	for _, action := range []string{"archive", "cancel"} {
+		api.HandleFunc("/queues/{qname}/pending_tasks/{task_id}:"+action, newCancelTaskHandlerFunc(rc, inspector)).Methods("POST")
+		api.HandleFunc("/queues/{qname}/pending_tasks:"+action+"_all", newCancelAllTasksHandlerFunc(rc, inspector, "pending")).Methods("POST")
+		api.HandleFunc("/queues/{qname}/pending_tasks:batch_"+action, newBatchCancelTasksHandlerFunc(rc, inspector)).Methods("POST")
+	}
 
-	api.HandleFunc("/queues/{qname}/scheduled_tasks", newListScheduledTasksHandlerFunc(inspector, payloadFmt)).Methods("GET")
+	api.HandleFunc("/queues/{qname}/scheduled_tasks", newListScheduledTasksHandlerFunc(rc, inspector, payloadFmt)).Methods("GET")
 	api.HandleFunc("/queues/{qname}/scheduled_tasks/{task_id}", newDeleteTaskHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/scheduled_tasks:delete_all", newDeleteAllScheduledTasksHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/scheduled_tasks:batch_delete", newBatchDeleteTasksHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}/scheduled_tasks/{task_id}:run", newRunTaskHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}/scheduled_tasks:run_all", newRunAllScheduledTasksHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}/scheduled_tasks:batch_run", newBatchRunTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/scheduled_tasks/{task_id}:archive", newArchiveTaskHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/scheduled_tasks:archive_all", newArchiveAllScheduledTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/scheduled_tasks:batch_archive", newBatchArchiveTasksHandlerFunc(inspector)).Methods("POST")
+	// Cancel a task that has not started: archived as cancelled, kept for its ttl_archived.
+	// ":archive" is the name these routes had when they archived without a reason.
+	for _, action := range []string{"archive", "cancel"} {
+		api.HandleFunc("/queues/{qname}/scheduled_tasks/{task_id}:"+action, newCancelTaskHandlerFunc(rc, inspector)).Methods("POST")
+		api.HandleFunc("/queues/{qname}/scheduled_tasks:"+action+"_all", newCancelAllTasksHandlerFunc(rc, inspector, "scheduled")).Methods("POST")
+		api.HandleFunc("/queues/{qname}/scheduled_tasks:batch_"+action, newBatchCancelTasksHandlerFunc(rc, inspector)).Methods("POST")
+	}
 
-	api.HandleFunc("/queues/{qname}/retry_tasks", newListRetryTasksHandlerFunc(inspector, payloadFmt)).Methods("GET")
+	api.HandleFunc("/queues/{qname}/retry_tasks", newListRetryTasksHandlerFunc(rc, inspector, payloadFmt)).Methods("GET")
 	api.HandleFunc("/queues/{qname}/retry_tasks/{task_id}", newDeleteTaskHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/retry_tasks:delete_all", newDeleteAllRetryTasksHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/retry_tasks:batch_delete", newBatchDeleteTasksHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}/retry_tasks/{task_id}:run", newRunTaskHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}/retry_tasks:run_all", newRunAllRetryTasksHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}/retry_tasks:batch_run", newBatchRunTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/retry_tasks/{task_id}:archive", newArchiveTaskHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/retry_tasks:archive_all", newArchiveAllRetryTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/retry_tasks:batch_archive", newBatchArchiveTasksHandlerFunc(inspector)).Methods("POST")
+	// Cancel a task that has not started: archived as cancelled, kept for its ttl_archived.
+	// ":archive" is the name these routes had when they archived without a reason.
+	for _, action := range []string{"archive", "cancel"} {
+		api.HandleFunc("/queues/{qname}/retry_tasks/{task_id}:"+action, newCancelTaskHandlerFunc(rc, inspector)).Methods("POST")
+		api.HandleFunc("/queues/{qname}/retry_tasks:"+action+"_all", newCancelAllTasksHandlerFunc(rc, inspector, "retry")).Methods("POST")
+		api.HandleFunc("/queues/{qname}/retry_tasks:batch_"+action, newBatchCancelTasksHandlerFunc(rc, inspector)).Methods("POST")
+	}
 
-	api.HandleFunc("/queues/{qname}/archived_tasks", newListArchivedTasksHandlerFunc(inspector, payloadFmt)).Methods("GET")
+	api.HandleFunc("/queues/{qname}/archived_tasks", newListArchivedTasksHandlerFunc(rc, inspector, payloadFmt)).Methods("GET")
 	api.HandleFunc("/queues/{qname}/archived_tasks/{task_id}", newDeleteTaskHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/archived_tasks:delete_all", newDeleteAllArchivedTasksHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/archived_tasks:batch_delete", newBatchDeleteTasksHandlerFunc(inspector)).Methods("POST")
@@ -246,7 +265,7 @@ func muxRouter(opts Options, rc redis.UniversalClient, inspector *asynq.Inspecto
 	api.HandleFunc("/queues/{qname}/archived_tasks:run_all", newRunAllArchivedTasksHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}/archived_tasks:batch_run", newBatchRunTasksHandlerFunc(inspector)).Methods("POST")
 
-	api.HandleFunc("/queues/{qname}/completed_tasks", newListCompletedTasksHandlerFunc(inspector, payloadFmt, resultFmt)).Methods("GET")
+	api.HandleFunc("/queues/{qname}/completed_tasks", newListCompletedTasksHandlerFunc(rc, inspector, payloadFmt, resultFmt)).Methods("GET")
 	api.HandleFunc("/queues/{qname}/completed_tasks/{task_id}", newDeleteTaskHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/completed_tasks:delete_all", newDeleteAllCompletedTasksHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/completed_tasks:batch_delete", newBatchDeleteTasksHandlerFunc(inspector)).Methods("POST")

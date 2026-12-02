@@ -12,6 +12,7 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Publikey/runqy/eta"
 	"github.com/Publikey/runqy/third_party/asynq"
 )
 
@@ -30,7 +31,10 @@ func newLookupEnv(t *testing.T) *lookupEnv {
 	inspector := asynq.NewInspectorFromRedisClient(rdb)
 	router := mux.NewRouter()
 	router.HandleFunc("/api/tasks", newListAllTasksHandlerFunc(rdb, inspector, DefaultPayloadFormatter, DefaultResultFormatter)).Methods("GET")
-	router.HandleFunc("/api/tasks/{task_id}", newGetTaskByIDHandlerFunc(rdb, inspector, DefaultPayloadFormatter, DefaultResultFormatter)).Methods("GET")
+	router.HandleFunc("/api/tasks/{task_id}", newGetTaskByIDHandlerFunc(rdb, inspector, eta.New(rdb, nil), DefaultPayloadFormatter, DefaultResultFormatter)).Methods("GET")
+	router.HandleFunc("/api/queue_timings", newQueueTimingsHandlerFunc(inspector, eta.New(rdb, nil))).Methods("GET")
+	router.HandleFunc("/api/queues/{qname}/pending_tasks", newListPendingTasksHandlerFunc(rdb, inspector, DefaultPayloadFormatter)).Methods("GET")
+	router.HandleFunc("/api/queues/{qname}/active_tasks", newListActiveTasksHandlerFunc(rdb, inspector, DefaultPayloadFormatter)).Methods("GET")
 	return &lookupEnv{rdb: rdb, client: asynq.NewClientFromRedisClient(rdb), inspector: inspector, router: router}
 }
 
@@ -194,5 +198,194 @@ func TestListAllTasksPendingSortedByPendingSince(t *testing.T) {
 	}
 	if len(r.Tasks) != 2 || r.Tasks[0].ID != "older" || r.Tasks[1].ID != "newer" || r.Tasks[0].PendingSince == "" {
 		t.Fatalf("unexpected order: %+v", r.Tasks)
+	}
+}
+
+// A pending task carries its queue position; other states do not.
+func TestGetTaskByIDQueuePosition(t *testing.T) {
+	e := newLookupEnv(t)
+	e.enqueue(t, "video.high", "t-1")
+	e.enqueue(t, "video.high", "t-2")
+	e.enqueue(t, "video.high", "t-later", asynq.ProcessIn(time.Hour))
+
+	var got map[string]any
+	if code := e.get(t, "/api/tasks/t-2", &got); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	pos, _ := got["queue_position"].(map[string]any)
+	if pos["position"] != float64(2) || pos["queue_pending"] != float64(2) || pos["reason"] != "no_workers" {
+		t.Fatalf("queue_position %v", got["queue_position"])
+	}
+
+	got = nil
+	if code := e.get(t, "/api/tasks/t-later", &got); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	if _, ok := got["queue_position"]; ok {
+		t.Fatalf("scheduled task must not have a queue position: %v", got["queue_position"])
+	}
+}
+
+// Timings recorded on the task hash are returned on the task and in the lists.
+func TestTaskTimings(t *testing.T) {
+	e := newLookupEnv(t)
+	ctx := context.Background()
+	e.enqueue(t, "video.high", "t-1")
+	now := time.Now()
+	e.rdb.HSet(ctx, "asynq:{video.high}:t:t-1",
+		"enqueued_at_ms", now.Add(-40*time.Second).UnixMilli(), "pending_ms", 5000)
+
+	var got map[string]any
+	if code := e.get(t, "/api/tasks/t-1", &got); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	tm, _ := got["timings"].(map[string]any)
+	if tm["enqueued_at"] == nil {
+		t.Fatalf("timings %v", got["timings"])
+	}
+	// 5s of earlier attempts + the current wait (the task was just pushed to pending).
+	if p, _ := tm["pending_seconds"].(float64); p < 5 || p > 8 {
+		t.Fatalf("pending_seconds %v", tm["pending_seconds"])
+	}
+	if total, _ := tm["total_seconds"].(float64); total < 40 || total > 43 {
+		t.Fatalf("total_seconds %v", tm["total_seconds"])
+	}
+	if _, ok := tm["run_seconds"]; ok {
+		t.Fatalf("a pending task has no run time: %v", tm)
+	}
+
+	var list struct {
+		Tasks []map[string]any `json:"tasks"`
+	}
+	if code := e.get(t, "/api/tasks?state=pending", &list); code != http.StatusOK || len(list.Tasks) != 1 {
+		t.Fatalf("list: status %d, %d tasks", code, len(list.Tasks))
+	}
+	if lt, _ := list.Tasks[0]["timings"].(map[string]any); lt["enqueued_at"] == nil {
+		t.Fatalf("list timings %v", list.Tasks[0]["timings"])
+	}
+}
+
+// The per-queue lists carry the timings too, and an active task run by a runqy worker
+// shows its worker and start from them.
+func TestPerQueueListsAndActiveWorkerFromTimings(t *testing.T) {
+	e := newLookupEnv(t)
+	ctx := context.Background()
+	e.enqueue(t, "video.high", "t-1")
+	e.enqueue(t, "video.high", "t-2")
+	e.rdb.HSet(ctx, "asynq:{video.high}:t:t-2", "enqueued_at_ms", time.Now().Add(-time.Minute).UnixMilli())
+
+	var list struct {
+		Tasks []map[string]any `json:"tasks"`
+	}
+	if code := e.get(t, "/api/queues/video.high/pending_tasks", &list); code != http.StatusOK || len(list.Tasks) != 2 {
+		t.Fatalf("pending list: status %d, %d tasks", code, len(list.Tasks))
+	}
+	found := false
+	for _, task := range list.Tasks {
+		if tm, _ := task["timings"].(map[string]any); task["id"] == "t-2" && tm["enqueued_at"] != nil {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no timings on t-2: %v", list.Tasks)
+	}
+
+	// t-1 is picked by a runqy worker: moved to active and stamped, as its dequeue does.
+	started := time.Now().Add(-5 * time.Second)
+	e.rdb.RPop(ctx, "asynq:{video.high}:pending")
+	e.rdb.LPush(ctx, "asynq:{video.high}:active", "t-1")
+	e.rdb.HSet(ctx, "asynq:{video.high}:t:t-1", "state", "active", "worker", "gpu-1:77", "started_at_ms", started.UnixMilli())
+
+	var got map[string]any
+	if code := e.get(t, "/api/tasks/t-1", &got); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	w, _ := got["worker"].(map[string]any)
+	if w["id"] != "gpu-1:77" || w["started"] == "" {
+		t.Fatalf("worker %v", got["worker"])
+	}
+	list.Tasks = nil
+	if code := e.get(t, "/api/queues/video.high/active_tasks", &list); code != http.StatusOK || len(list.Tasks) != 1 {
+		t.Fatalf("active list: status %d, %d tasks", code, len(list.Tasks))
+	}
+	if st, _ := list.Tasks[0]["start_time"].(string); st == "" || st == "-" {
+		t.Fatalf("active task without start: %v", list.Tasks[0])
+	}
+}
+
+func TestQueueTimingsEndpoint(t *testing.T) {
+	e := newLookupEnv(t)
+	ctx := context.Background()
+	e.enqueue(t, "video.high", "t-1")
+	e.enqueue(t, "audio.default", "t-2")
+	e.rdb.RPush(ctx, "asynq:{video.high}:waits", "4000", "8000:6000")
+	e.rdb.RPush(ctx, "asynq:{video.high}:durations", "2000")
+
+	var got struct {
+		Queues []map[string]any `json:"queues"`
+	}
+	if code := e.get(t, "/api/queue_timings", &got); code != http.StatusOK || len(got.Queues) != 2 {
+		t.Fatalf("status %d, queues %v", code, got.Queues)
+	}
+	if code := e.get(t, "/api/queue_timings?queue=video", &got); code != http.StatusOK || len(got.Queues) != 1 {
+		t.Fatalf("filtered: status %d, queues %v", code, got.Queues)
+	}
+	q := got.Queues[0]
+	wait, _ := q["wait"].(map[string]any)
+	acc, _ := q["estimate_accuracy"].(map[string]any)
+	if q["queue"] != "video.high" || wait["samples"] != float64(2) || acc["samples"] != float64(1) || acc["mean_error_seconds"] != float64(-2) {
+		t.Fatalf("timings %v", q)
+	}
+	if q["estimated_wait_reason"] != "no_workers" {
+		t.Fatalf("estimated wait reason %v", q["estimated_wait_reason"])
+	}
+}
+
+// The dashboard's archive action on a task that has not started is a cancellation: the
+// task says who cancelled it and is kept for its ttl. A running task cannot be cancelled.
+func TestDashboardCancel(t *testing.T) {
+	e := newLookupEnv(t)
+	ctx := context.Background()
+	e.router.HandleFunc("/api/queues/{qname}/pending_tasks/{task_id}:archive", newCancelTaskHandlerFunc(e.rdb, e.inspector)).Methods("POST")
+	e.router.HandleFunc("/api/queues/{qname}/pending_tasks:cancel_all", newCancelAllTasksHandlerFunc(e.rdb, e.inspector, "pending")).Methods("POST")
+	e.router.HandleFunc("/api/queues/{qname}/active_tasks/{task_id}:cancel", newRunningNotCancellableHandlerFunc()).Methods("POST")
+	post := func(url string) int {
+		rec := httptest.NewRecorder()
+		e.router.ServeHTTP(rec, httptest.NewRequest("POST", url, nil))
+		return rec.Code
+	}
+	e.enqueue(t, "video.high", "t-1")
+	e.enqueue(t, "video.high", "t-2")
+	e.enqueue(t, "video.high", "t-3")
+
+	if code := post("/api/queues/video.high/pending_tasks/t-1:archive"); code != http.StatusNoContent {
+		t.Fatalf("archive: status %d", code)
+	}
+	var got map[string]any
+	if code := e.get(t, "/api/tasks/t-1", &got); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	tm, _ := got["timings"].(map[string]any)
+	if got["state"] != "archived" || got["error_message"] != "cancelled by admin" || tm["cancelled_by"] != "admin" {
+		t.Fatalf("cancelled task: state %v, error %v, timings %v", got["state"], got["error_message"], tm)
+	}
+	if ttl, _ := e.rdb.TTL(ctx, "asynq:{video.high}:t:t-1").Result(); ttl <= 0 {
+		t.Fatalf("cancelled task has no expiry (ttl %v)", ttl)
+	}
+
+	if code := post("/api/queues/video.high/pending_tasks/t-1:archive"); code != http.StatusNoContent {
+		t.Fatalf("cancelling twice: status %d", code)
+	}
+	if code := post("/api/queues/video.high/pending_tasks/nope:archive"); code != http.StatusNotFound {
+		t.Fatalf("unknown task: status %d, want 404", code)
+	}
+	if code := post("/api/queues/video.high/active_tasks/t-2:cancel"); code != http.StatusConflict {
+		t.Fatalf("active cancel route: status %d, want 409", code)
+	}
+	if code := post("/api/queues/video.high/pending_tasks:cancel_all"); code != http.StatusOK {
+		t.Fatalf("cancel all: status %d", code)
+	}
+	if n, _ := e.rdb.LLen(ctx, "asynq:{video.high}:pending").Result(); n != 0 {
+		t.Fatalf("%d pending task(s) left after cancel all", n)
 	}
 }

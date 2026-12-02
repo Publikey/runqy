@@ -15,6 +15,145 @@ const docTemplate = `{
     "host": "{{.Host}}",
     "basePath": "{{.BasePath}}",
     "paths": {
+        "/api/autoscale/instances/{id}/logs": {
+            "get": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "autoscale"
+                ],
+                "summary": "Autoscaler instance logs",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Instance ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/autoscale.InstanceLogs"
+                        }
+                    }
+                }
+            }
+        },
+        "/api/autoscale/instances/{id}/protect": {
+            "post": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "autoscale"
+                ],
+                "summary": "Protect an autoscaler instance",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Instance ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/api/autoscale/instances/{id}/unprotect": {
+            "post": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "autoscale"
+                ],
+                "summary": "Unprotect an autoscaler instance",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Instance ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": {
+                                "type": "string"
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/api/autoscale/queues/{queue}/resume": {
+            "post": {
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "autoscale"
+                ],
+                "summary": "Resume provisioning for a queue",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Parent queue name",
+                        "name": "queue",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
+        "/api/autoscale/status": {
+            "get": {
+                "description": "Returns tracked GPU instances, their states, and accumulated cost",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "autoscale"
+                ],
+                "summary": "Autoscaling status",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.AutoscaleStatusResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/api/vaults": {
             "get": {
                 "description": "List all vaults with entry counts",
@@ -455,7 +594,7 @@ const docTemplate = `{
         },
         "/queue/{uuid}": {
             "get": {
-                "description": "Retrieve the body of the response or the status of the request if has not been processed already.",
+                "description": "Retrieve task status instantly, or long-poll with ?wait=true until completed/archived (30s timeout).\ntimings gives when the task entered, started and finished, and how long it waited and ran.\nWhile the task is pending, queue_position gives its exact position in its sub-queue and an estimate of the tasks picked before it and of its wait.",
                 "consumes": [
                     "application/json"
                 ],
@@ -473,6 +612,12 @@ const docTemplate = `{
                         "name": "uuid",
                         "in": "path",
                         "required": true
+                    },
+                    {
+                        "type": "string",
+                        "description": "Set to 'true' to long-poll until completed/archived (default: instant)",
+                        "name": "wait",
+                        "in": "query"
                     }
                 ],
                 "responses": {
@@ -490,6 +635,47 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/models.APIErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/queue/{uuid}/cancel": {
+            "post": {
+                "description": "Cancels a pending, scheduled or retry task. It is not deleted: it is archived with \"cancelled by client\" (or admin) as its last error and kept for its ttl_archived, so GET /queue/{uuid} still answers and says why it never ran.\nA running task cannot be cancelled (409): workers do not interrupt tasks. A completed or failed task cannot either (409). Cancelling an already cancelled task succeeds and changes nothing.",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "queue"
+                ],
+                "summary": "Cancel a task that has not started",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "The uuid of the task",
+                        "name": "uuid",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/api.CancelTaskResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/models.APIErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
                         "schema": {
                             "$ref": "#/definitions/models.APIErrorResponse"
                         }
@@ -901,6 +1087,30 @@ const docTemplate = `{
         }
     },
     "definitions": {
+        "api.AutoscaleStatusResponse": {
+            "type": "object",
+            "properties": {
+                "count": {
+                    "type": "integer"
+                },
+                "instances": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/autoscale.Instance"
+                    }
+                },
+                "pauses": {
+                    "description": "Pauses lists queues whose provisioning is on hold after repeated failures.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/autoscale.Pause"
+                    }
+                },
+                "total_cost": {
+                    "type": "number"
+                }
+            }
+        },
         "api.BatchTaskRequest": {
             "type": "object",
             "required": [
@@ -938,11 +1148,45 @@ const docTemplate = `{
                 "failed": {
                     "type": "integer"
                 },
+                "queue_position": {
+                    "description": "QueuePosition is where the last task of the batch stands: its estimated wait is the\ntime before every task of the batch has been picked.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/eta.Position"
+                        }
+                    ]
+                },
                 "task_ids": {
                     "type": "array",
                     "items": {
                         "type": "string"
                     }
+                }
+            }
+        },
+        "api.CancelTaskResponse": {
+            "type": "object",
+            "properties": {
+                "already_cancelled": {
+                    "description": "AlreadyCancelled is true when the task had been cancelled before this call.",
+                    "type": "boolean"
+                },
+                "cancelled_by": {
+                    "description": "CancelledBy is who cancelled it: \"client\" or \"admin\".",
+                    "type": "string"
+                },
+                "message": {
+                    "type": "string"
+                },
+                "queue": {
+                    "type": "string"
+                },
+                "state": {
+                    "description": "State is the task's state after the call: always \"archived\".",
+                    "type": "string"
+                },
+                "task_id": {
+                    "type": "string"
                 }
             }
         },
@@ -960,11 +1204,9 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "priority": {
+                    "description": "0 = idle-only sub-queue (served only when the worker's other queues are empty)",
                     "type": "integer",
-                    "minimum": 1
-                },
-                "provider": {
-                    "type": "string"
+                    "minimum": 0
                 }
             }
         },
@@ -1028,6 +1270,12 @@ const docTemplate = `{
                     "type": "array",
                     "items": {
                         "$ref": "#/definitions/queueworker.QueueSummary"
+                    }
+                },
+                "warnings": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
                     }
                 }
             }
@@ -1165,12 +1413,37 @@ const docTemplate = `{
                 "concurrency": {
                     "type": "integer"
                 },
+                "control_actions": {
+                    "description": "empty: worker predates the control channel",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "held": {
+                    "description": "parent queues not taking new tasks",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "instance_id": {
+                    "description": "autoscaler correlation id (if autoscaler-managed)",
+                    "type": "string"
+                },
                 "is_stale": {
                     "description": "True if last_beat \u003e 30s ago",
                     "type": "boolean"
                 },
                 "last_beat": {
                     "type": "integer"
+                },
+                "last_command": {
+                    "$ref": "#/definitions/control.LastCommand"
+                },
+                "protected": {
+                    "description": "worker self-declared protection from autoscaling",
+                    "type": "boolean"
                 },
                 "queues": {
                     "type": "string"
@@ -1179,6 +1452,9 @@ const docTemplate = `{
                     "type": "integer"
                 },
                 "status": {
+                    "type": "string"
+                },
+                "version": {
                     "type": "string"
                 },
                 "worker_id": {
@@ -1194,6 +1470,10 @@ const docTemplate = `{
                 },
                 "priority": {
                     "type": "integer"
+                },
+                "strict_priority": {
+                    "description": "poll sub-queues in strict priority order (default: weighted)",
+                    "type": "boolean"
                 }
             }
         },
@@ -1225,6 +1505,187 @@ const docTemplate = `{
                     "items": {
                         "$ref": "#/definitions/api.WorkerInfo"
                     }
+                }
+            }
+        },
+        "autoscale.Instance": {
+            "type": "object",
+            "properties": {
+                "cost_accumulated": {
+                    "type": "number"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "error": {
+                    "description": "Error is the provider error when the machine could not be rented at all.",
+                    "type": "string"
+                },
+                "gpu": {
+                    "description": "GPU is the model actually rented, read from the metadata (empty when unknown).",
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "instance_id": {
+                    "type": "string"
+                },
+                "last_job_at": {
+                    "type": "string"
+                },
+                "price_per_hour": {
+                    "type": "number"
+                },
+                "protected": {
+                    "type": "boolean"
+                },
+                "provider": {
+                    "type": "string"
+                },
+                "provider_instance_id": {
+                    "description": "ProviderInstanceID is the provider's own id for the machine (Vast.ai contract,\nRunPod pod), empty when provisioning failed before a machine was rented.",
+                    "type": "string"
+                },
+                "queue": {
+                    "type": "string"
+                },
+                "reason": {
+                    "description": "Reason explains why the instance was torn down (boot timeout, provider failure,\nlost heartbeat, scale-down...).",
+                    "type": "string"
+                },
+                "status": {
+                    "type": "string"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "worker_id": {
+                    "type": "string"
+                }
+            }
+        },
+        "autoscale.InstanceLogs": {
+            "type": "object",
+            "properties": {
+                "error": {
+                    "description": "why the capture failed, for saved logs",
+                    "type": "string"
+                },
+                "fetched_at": {
+                    "type": "string"
+                },
+                "instance_id": {
+                    "type": "string"
+                },
+                "logs": {
+                    "type": "string"
+                },
+                "source": {
+                    "description": "Source is \"live\" (just fetched from the provider) or \"saved\" (captured when the\ninstance was destroyed).",
+                    "type": "string"
+                }
+            }
+        },
+        "autoscale.Pause": {
+            "type": "object",
+            "properties": {
+                "cause": {
+                    "type": "string"
+                },
+                "failures": {
+                    "type": "integer"
+                },
+                "kind": {
+                    "description": "provision, boot or host",
+                    "type": "string"
+                },
+                "queue": {
+                    "type": "string"
+                },
+                "suspended": {
+                    "description": "Suspended marks a queue that reached max_boot_failures: provisioning is stopped for\na day rather than retried within the hour (see ResumeQueue).",
+                    "type": "boolean"
+                },
+                "until": {
+                    "type": "string"
+                }
+            }
+        },
+        "control.LastCommand": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string"
+                },
+                "at": {
+                    "type": "integer"
+                },
+                "id": {
+                    "type": "string"
+                },
+                "message": {
+                    "type": "string"
+                },
+                "state": {
+                    "description": "running, done, failed",
+                    "type": "string"
+                }
+            }
+        },
+        "eta.Position": {
+            "type": "object",
+            "properties": {
+                "assumption": {
+                    "description": "Assumption is set when the estimate counts on something that has not happened yet\n(AssumptionScaleUp).",
+                    "type": "string"
+                },
+                "estimated_completion_at": {
+                    "type": "string"
+                },
+                "estimated_run_seconds": {
+                    "description": "EstimatedRunSeconds is the mean run time of the sub-queue's recent tasks.",
+                    "type": "number"
+                },
+                "estimated_start_at": {
+                    "type": "string"
+                },
+                "estimated_tasks_ahead": {
+                    "description": "EstimatedTasksAhead is the estimated number of tasks, in every queue served by the\nsame workers, that will be picked before this one.",
+                    "type": "integer"
+                },
+                "estimated_total_seconds": {
+                    "description": "EstimatedTotalSeconds is wait + run: the estimated time before the result is ready.",
+                    "type": "number"
+                },
+                "estimated_wait_high_seconds": {
+                    "type": "number"
+                },
+                "estimated_wait_low_seconds": {
+                    "description": "EstimatedWaitLowSeconds and EstimatedWaitHighSeconds bracket it: median run times\nand no new task, 90th percentile run times and the same arrivals.",
+                    "type": "number"
+                },
+                "estimated_wait_seconds": {
+                    "description": "EstimatedWaitSeconds is the estimated time before a worker picks the task: mean run\ntimes, tasks keep arriving in the other queues at their recent rate.",
+                    "type": "number"
+                },
+                "position": {
+                    "description": "Position is exact: 1 means the task is the next one of its sub-queue.",
+                    "type": "integer"
+                },
+                "queue_pending": {
+                    "description": "QueuePending is the number of pending tasks in the sub-queue (exact).",
+                    "type": "integer"
+                },
+                "reason": {
+                    "type": "string"
+                },
+                "slots": {
+                    "type": "integer"
+                },
+                "workers": {
+                    "description": "Workers is the number of live workers serving the sub-queue, Slots their total concurrency.",
+                    "type": "integer"
                 }
             }
         },
@@ -1281,8 +1742,7 @@ const docTemplate = `{
                 "result": {
                     "type": "array",
                     "items": {
-                        "type": "integer",
-                        "format": "int32"
+                        "type": "integer"
                     }
                 },
                 "retried": {
@@ -1304,6 +1764,14 @@ const docTemplate = `{
                 },
                 "info": {
                     "$ref": "#/definitions/models.AddTaskInfoDoc"
+                },
+                "queue_position": {
+                    "description": "QueuePosition is set while the task is pending (see ResponseGet).",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/eta.Position"
+                        }
+                    ]
                 }
             }
         },
@@ -1376,12 +1844,132 @@ const docTemplate = `{
             "properties": {
                 "info": {
                     "$ref": "#/definitions/models.GetTaskInfoDoc"
+                },
+                "queue_position": {
+                    "description": "QueuePosition is set while the task is pending: its exact position in its sub-queue\nand the estimated wait before a worker picks it.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/eta.Position"
+                        }
+                    ]
+                },
+                "timings": {
+                    "description": "Timings is when the task entered, started and finished, and how long it waited and\nran (only what was recorded).",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/timings.Timings"
+                        }
+                    ]
+                }
+            }
+        },
+        "queueworker.AlertRule": {
+            "type": "object",
+            "properties": {
+                "disabled": {
+                    "description": "in a queue override: turn this rule type off",
+                    "type": "boolean"
+                },
+                "for": {
+                    "description": "condition must hold this long before firing (Go duration; default 0, 1m for worker_unhealthy)",
+                    "type": "string"
+                },
+                "max_latency": {
+                    "description": "latency",
+                    "type": "string"
+                },
+                "max_wait": {
+                    "description": "estimated_wait",
+                    "type": "string"
+                },
+                "resolve_after": {
+                    "description": "ResolveAfter is how long the condition must stay clear before a firing alert is\nresolved (Go duration, default 5m; \"0\" resolves at once).",
+                    "type": "string"
+                },
+                "sub_queues": {
+                    "description": "SubQueues limits a queue's no_workers / latency / pending / estimated_wait rule to the pending jobs of\nthese sub-queues (short names); empty = the whole queue. It is how a queue leaves an\nidle-only (priority 0) sub-queue, whose backlog is expected, out of its alerts. Only\nallowed in a queue's own rules.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "threshold": {
+                    "description": "pending",
+                    "type": "integer"
+                },
+                "type": {
+                    "type": "string"
+                },
+                "when_idle": {
+                    "description": "no_workers: also fire when nothing is pending",
+                    "type": "boolean"
+                }
+            }
+        },
+        "queueworker.AutoscaleConfig": {
+            "type": "object",
+            "properties": {
+                "boot_timeout": {
+                    "description": "Go duration, default 20m",
+                    "type": "string"
+                },
+                "enabled": {
+                    "type": "boolean"
+                },
+                "instance": {
+                    "$ref": "#/definitions/queueworker.InstanceSpec"
+                },
+                "max_boot_failures": {
+                    "description": "MaxBootFailures is how many instances in a row may fail to become ready before\nprovisioning is suspended for the queue (default 5).",
+                    "type": "integer"
+                },
+                "max_workers": {
+                    "type": "integer"
+                },
+                "min_workers": {
+                    "type": "integer"
+                },
+                "poll_interval": {
+                    "description": "Go duration, default 30s",
+                    "type": "string"
+                },
+                "provider": {
+                    "description": "references an autoscale_providers row by name",
+                    "type": "string"
+                },
+                "scale_down": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/queueworker.ScaleTrigger"
+                    }
+                },
+                "scale_up": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/queueworker.ScaleTrigger"
+                    }
                 }
             }
         },
         "queueworker.DeploymentConfig": {
             "type": "object",
             "properties": {
+                "alerts": {
+                    "description": "Alerts is the per-queue alert override, stored like Autoscale (authored in YAML as a\nsibling of ` + "`" + `deployment` + "`" + `, QueueYAML.Alerts).",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/queueworker.QueueAlertsConfig"
+                        }
+                    ]
+                },
+                "autoscale": {
+                    "description": "Autoscale is the per-queue GPU autoscaling config. It is stored alongside the rest of\nthe deployment JSON so it round-trips through the DB, REST API/CLI, and the UI. In YAML\nit is authored as a sibling of ` + "`" + `deployment` + "`" + ` (QueueYAML.Autoscale) and folded in here on load.",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/queueworker.AutoscaleConfig"
+                        }
+                    ]
+                },
                 "branch": {
                     "type": "string"
                 },
@@ -1395,6 +1983,14 @@ const docTemplate = `{
                 "git_url": {
                     "type": "string"
                 },
+                "limits": {
+                    "description": "Per-queue task lifecycle overrides (stored in deployment JSONB)",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/queueworker.LimitsConfig"
+                        }
+                    ]
+                },
                 "mode": {
                     "type": "string"
                 },
@@ -1407,11 +2003,78 @@ const docTemplate = `{
                 "startup_timeout_secs": {
                     "type": "integer"
                 },
+                "strict_priority": {
+                    "description": "StrictPriority is the sub-queue polling order sent to workers, stored like Autoscale\n(authored in YAML at the queue level, QueueYAML.StrictPriority).",
+                    "type": "boolean"
+                },
                 "vaults": {
                     "description": "List of vault names to inject as env vars",
                     "type": "array",
                     "items": {
                         "type": "string"
+                    }
+                }
+            }
+        },
+        "queueworker.InstanceSpec": {
+            "type": "object",
+            "properties": {
+                "disk_gb": {
+                    "type": "integer"
+                },
+                "gpu": {
+                    "type": "string"
+                },
+                "image": {
+                    "type": "string"
+                },
+                "max_price_per_hour": {
+                    "type": "number"
+                },
+                "min_download_mbps": {
+                    "description": "MinDownloadMbps keeps hosts advertising at least this download speed, for queues\nthat fetch a lot at boot. It overrides the provider's own setting (Vast.ai only).",
+                    "type": "number"
+                },
+                "min_ram_gb": {
+                    "description": "system RAM, not GPU memory",
+                    "type": "integer"
+                },
+                "min_vcpu": {
+                    "type": "integer"
+                }
+            }
+        },
+        "queueworker.LimitsConfig": {
+            "type": "object",
+            "properties": {
+                "active_timeout": {
+                    "type": "string"
+                },
+                "max_retry": {
+                    "type": "integer"
+                },
+                "pending_timeout": {
+                    "type": "string"
+                },
+                "ttl_archived": {
+                    "type": "string"
+                },
+                "ttl_completed": {
+                    "type": "string"
+                }
+            }
+        },
+        "queueworker.QueueAlertsConfig": {
+            "type": "object",
+            "properties": {
+                "disabled": {
+                    "description": "mute every alert for this queue",
+                    "type": "boolean"
+                },
+                "rules": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/queueworker.AlertRule"
                     }
                 }
             }
@@ -1431,9 +2094,6 @@ const docTemplate = `{
                 "priority": {
                     "type": "integer"
                 },
-                "provider": {
-                    "type": "string"
-                },
                 "updated_at": {
                     "type": "integer"
                 }
@@ -1447,8 +2107,129 @@ const docTemplate = `{
                 },
                 "priority": {
                     "type": "integer"
+                }
+            }
+        },
+        "queueworker.ScaleTrigger": {
+            "type": "object",
+            "properties": {
+                "cron": {
+                    "description": "schedule",
+                    "type": "string"
                 },
-                "provider": {
+                "duration": {
+                    "description": "schedule scale_up: hold the target this long (Go duration)",
+                    "type": "string"
+                },
+                "max_latency": {
+                    "description": "latency (Go duration)",
+                    "type": "string"
+                },
+                "max_wait": {
+                    "description": "estimated_wait (Go duration)",
+                    "type": "string"
+                },
+                "sub_queues": {
+                    "description": "SubQueues limits no_workers, queue_depth, latency and estimated_wait to these sub-queues (short\nnames, e.g. [\"premium\"]). Empty means every sub-queue of the parent. On idle, only\ntasks of these sub-queues keep an instance from being scaled down (it is drained, so\na task of another sub-queue it is running still finishes); this needs a worker that\nreports its activity per sub-queue, older ones count every task.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "threshold": {
+                    "description": "queue_depth",
+                    "type": "integer"
+                },
+                "timeout": {
+                    "description": "idle (Go duration)",
+                    "type": "string"
+                },
+                "trigger": {
+                    "type": "string"
+                },
+                "workers": {
+                    "description": "schedule (target count)",
+                    "type": "integer"
+                }
+            }
+        },
+        "timings.Attempt": {
+            "type": "object",
+            "properties": {
+                "error": {
+                    "type": "string"
+                },
+                "outcome": {
+                    "description": "Outcome is completed, retry (failed, retried later), failed (failed for good),\npending_timeout (archived without running) or lease_expired (its worker was lost).",
+                    "type": "string"
+                },
+                "run_seconds": {
+                    "type": "number"
+                },
+                "started_at": {
+                    "type": "string"
+                },
+                "worker": {
+                    "type": "string"
+                }
+            }
+        },
+        "timings.Timings": {
+            "type": "object",
+            "properties": {
+                "attempts": {
+                    "description": "Attempts is the history of the attempts that ended, oldest first (the first 20;\nAttemptsCount counts them all). Not filled in task lists.",
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/timings.Attempt"
+                    }
+                },
+                "attempts_count": {
+                    "type": "integer"
+                },
+                "cancelled_at": {
+                    "type": "string"
+                },
+                "cancelled_by": {
+                    "description": "CancelledBy is set on a task that was cancelled before it ran (\"client\" or \"admin\"),\nwith CancelledAt. Such a task is archived; FinishedAt is the same moment.",
+                    "type": "string"
+                },
+                "enqueued_at": {
+                    "description": "EnqueuedAt is when the server accepted the task.",
+                    "type": "string"
+                },
+                "estimated_wait_seconds": {
+                    "description": "EstimatedWaitSeconds is the wait the server estimated when the task was enqueued,\nto compare with PendingSeconds.",
+                    "type": "number"
+                },
+                "finished_at": {
+                    "description": "FinishedAt is when the task completed or failed for good.",
+                    "type": "string"
+                },
+                "first_started_at": {
+                    "description": "FirstStartedAt is when a worker first picked the task; StartedAt is the start of its\nlatest attempt (the same unless the task was retried).",
+                    "type": "string"
+                },
+                "last_run_seconds": {
+                    "type": "number"
+                },
+                "pending_seconds": {
+                    "description": "PendingSeconds is the time spent waiting for a worker, all attempts together.",
+                    "type": "number"
+                },
+                "run_seconds": {
+                    "description": "RunSeconds is the time spent running, all attempts together; LastRunSeconds is the\nlatest finished attempt alone.",
+                    "type": "number"
+                },
+                "started_at": {
+                    "type": "string"
+                },
+                "total_seconds": {
+                    "description": "TotalSeconds goes from EnqueuedAt to FinishedAt (or to now). With retries it also\nincludes the delays between attempts.",
+                    "type": "number"
+                },
+                "worker": {
+                    "description": "Worker is the worker that ran the latest attempt (or is running it).",
                     "type": "string"
                 }
             }

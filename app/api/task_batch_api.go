@@ -7,11 +7,13 @@ import (
 	"time"
 
 	"github.com/Publikey/runqy/client"
+	"github.com/Publikey/runqy/eta"
 	"github.com/Publikey/runqy/models"
 	queueworker "github.com/Publikey/runqy/queues"
 	t "github.com/Publikey/runqy/tasks"
 	"github.com/gin-gonic/gin"
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -28,6 +30,9 @@ type BatchTaskResponse struct {
 	Failed   int      `json:"failed"`
 	TaskIDs  []string `json:"task_ids"`
 	Errors   []string `json:"errors,omitempty"`
+	// QueuePosition is where the last task of the batch stands: its estimated wait is the
+	// time before every task of the batch has been picked.
+	QueuePosition *eta.Position `json:"queue_position,omitempty"`
 }
 
 // AddTaskBatch godoc
@@ -43,7 +48,7 @@ type BatchTaskResponse struct {
 //	@Router			/queue/add-batch [post]
 //
 // AddTaskBatch returns a handler that enqueues multiple tasks using Redis pipelining
-func AddTaskBatch(qwConfigDir string, qwStore *queueworker.Store) gin.HandlerFunc {
+func AddTaskBatch(qwConfigDir string, qwStore *queueworker.Store, estimator *eta.Estimator) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		var req BatchTaskRequest
 		if err := c.ShouldBindJSON(&req); err != nil {
@@ -139,7 +144,7 @@ func AddTaskBatch(qwConfigDir string, qwStore *queueworker.Store) gin.HandlerFun
 				asynq.Queue(queue),
 				asynq.MaxRetry(limits.MaxRetry),
 				asynq.Retention(limits.TTLCompleted), // inspector consistency; worker TTL is authoritative
-				client.LimitFields(limits, activeTimeout),
+				client.LimitFields(limits, activeTimeout, timings.ClockFor(rdb).Now()),
 			}
 			if activeTimeout > 0 {
 				opts = append(opts, asynq.Timeout(activeTimeout))
@@ -173,8 +178,17 @@ func AddTaskBatch(qwConfigDir string, qwStore *queueworker.Store) gin.HandlerFun
 		// Execute remaining pipeline commands
 		if len(taskEntries) > 0 {
 			pipe.SAdd(ctx, "asynq:queues", queue)
+			eta.RecordArrivals(ctx, pipe, queue, len(taskEntries), timings.ClockFor(rdb).Now())
 			if _, err := pipe.Exec(ctx); err != nil {
 				response.Errors = append(response.Errors, fmt.Sprintf("final pipeline error: %v", err))
+			}
+		}
+
+		// Position of the last task of the batch: by then every task of the batch has
+		// been picked.
+		if n := len(taskEntries); n > 0 && estimator != nil {
+			if pos, err := estimator.Estimate(ctx, queue, taskEntries[n-1].taskID); err == nil {
+				response.QueuePosition = pos
 			}
 		}
 

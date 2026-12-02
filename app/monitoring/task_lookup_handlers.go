@@ -12,7 +12,9 @@ import (
 	"github.com/gorilla/mux"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/Publikey/runqy/eta"
 	"github.com/Publikey/runqy/third_party/asynq"
+	"github.com/Publikey/runqy/timings"
 )
 
 // ****************************************************************************
@@ -43,13 +45,18 @@ type taskDetail struct {
 	KeyTTL *int64 `json:"key_ttl_seconds,omitempty"`
 	// Set when the task is active and an asynq server reports it in its active workers.
 	Worker *taskWorker `json:"worker,omitempty"`
+	// Set while the task is pending: exact position in its sub-queue and estimated wait.
+	QueuePosition *eta.Position `json:"queue_position,omitempty"`
+	// When the task entered, started and finished, how long it waited and ran.
+	Timings *timings.Timings `json:"timings,omitempty"`
 }
 
 type taskListItem struct {
 	*taskInfo
-	Group        string `json:"group,omitempty"`
-	IsOrphaned   bool   `json:"is_orphaned"`
-	PendingSince string `json:"pending_since,omitempty"`
+	Group        string           `json:"group,omitempty"`
+	IsOrphaned   bool             `json:"is_orphaned"`
+	PendingSince string           `json:"pending_since,omitempty"`
+	Timings      *timings.Timings `json:"timings,omitempty"`
 }
 
 type listAllTasksResponse struct {
@@ -103,7 +110,7 @@ func parseNanoTime(s string) string {
 	return time.Unix(0, n).Format(time.RFC3339)
 }
 
-func newGetTaskByIDHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspector, pf PayloadFormatter, rf ResultFormatter) http.HandlerFunc {
+func newGetTaskByIDHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspector, estimator *eta.Estimator, pf PayloadFormatter, rf ResultFormatter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := mux.Vars(r)["task_id"]
 		if id == "" {
@@ -154,13 +161,27 @@ func newGetTaskByIDHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspec
 				}
 			}
 		}
+		if t, err := timings.Read(ctx, rc, qname, id, info.State.String(), timings.ClockFor(rc).Now()); err == nil {
+			resp.Timings = t
+		}
 		if ttl, err := rc.TTL(ctx, key).Result(); err == nil && ttl > 0 {
 			secs := int64(ttl.Seconds())
 			resp.KeyTTL = &secs
 		}
-		if info.State == asynq.TaskStateActive {
-			// Only asynq-native servers publish their in-flight tasks; runqy workers do not
-			// (yet), in which case the worker stays unknown.
+		if info.State == asynq.TaskStatePending {
+			// Best effort: the task is shown without its position if it cannot be computed.
+			if pos, err := estimator.Estimate(ctx, qname, id); err == nil {
+				resp.QueuePosition = pos
+			}
+		}
+		if info.State == asynq.TaskStateActive && resp.Timings != nil && resp.Timings.Worker != "" {
+			// runqy workers stamp themselves on the task they run.
+			resp.Worker = &taskWorker{ID: resp.Timings.Worker}
+			if resp.Timings.StartedAt != nil {
+				resp.Worker.Started = resp.Timings.StartedAt.Format(time.RFC3339)
+			}
+		} else if info.State == asynq.TaskStateActive {
+			// asynq-native servers publish their in-flight tasks instead.
 			if servers, err := inspector.Servers(); err == nil {
 			outer:
 				for _, srv := range servers {
@@ -331,6 +352,21 @@ func newListAllTasksHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspe
 				item.PendingSince = time.Unix(0, ns).Format(time.RFC3339)
 			}
 			items = append(items, item)
+		}
+		// Timings of the listed page only (one HMGET per task, pipelined).
+		if len(items) > 0 {
+			ctx := r.Context()
+			now := timings.ClockFor(rc).Now()
+			pipe := rc.Pipeline()
+			cmds := make([]*redis.SliceCmd, len(items))
+			for i, t := range all[start:end] {
+				cmds[i] = pipe.HMGet(ctx, taskHashKey(t.Queue, t.ID), timings.ListFields...)
+			}
+			if _, err := pipe.Exec(ctx); err == nil {
+				for i, c := range cmds {
+					items[i].Timings = timings.Compute(timings.FieldMap(timings.ListFields, c.Val()), state, now)
+				}
+			}
 		}
 		writeResponseJSON(w, listAllTasksResponse{Tasks: items, Total: total, Page: page, Size: size})
 	}
