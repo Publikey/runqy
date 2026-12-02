@@ -358,7 +358,7 @@ Access the built-in web dashboard at `/monitoring`:
 
 </details>
 
-Runqy also exposes Prometheus metrics at `/metrics`. See the [Monitoring Guide](https://runqy.com/docs/guides/monitoring/) for Grafana dashboards and alerting.
+Runqy also exposes Prometheus metrics at `/metrics` (API key required: `RUNQY_METRICS_API_KEY` or the admin key). See the [Monitoring Guide](https://runqy.com/docs/guides/monitoring/) for Grafana dashboards and alerting.
 
 ## Architecture
 

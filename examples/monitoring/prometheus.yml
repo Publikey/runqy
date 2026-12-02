@@ -8,5 +8,8 @@ rule_files:
 scrape_configs:
   - job_name: runqy
     metrics_path: /metrics
+    # /metrics requires a key: RUNQY_METRICS_API_KEY of the runqy service (docker-compose.yml).
+    authorization:
+      credentials: change-me-metrics
     static_configs:
       - targets: ['runqy:3000']   # the runqy server

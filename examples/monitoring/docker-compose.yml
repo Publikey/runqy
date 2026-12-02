@@ -6,7 +6,8 @@
 #   Prometheus  http://localhost:9090
 #   Grafana     http://localhost:3001               (admin / admin, dashboard "runqy")
 #
-# Change RUNQY_API_KEY and the PostgreSQL password before exposing any of this.
+# Change RUNQY_API_KEY, RUNQY_METRICS_API_KEY (also in prometheus.yml) and the PostgreSQL
+# password before exposing any of this.
 
 services:
   redis:
@@ -43,6 +44,8 @@ services:
       DATABASE_PASSWORD: runqy
       DATABASE_DBNAME: runqy
       RUNQY_API_KEY: change-me
+      # Opens /metrics only: the key Prometheus sends (prometheus.yml).
+      RUNQY_METRICS_API_KEY: change-me-metrics
     depends_on:
       redis:
         condition: service_healthy

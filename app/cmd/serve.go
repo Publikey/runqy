@@ -488,8 +488,8 @@ func runServe(cmd *cobra.Command, args []string) {
 	router.GET("/swagger/*any", ginSwagger.WrapHandler(swaggerFiles.Handler))
 	router.StaticFile("/swagger.yaml", "./docs/swagger.yaml")
 
-	// Prometheus metrics endpoint
-	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	// Prometheus metrics endpoint: admin key or RUNQY_METRICS_API_KEY.
+	router.GET("/metrics", api.AuthorizeMetrics(cfg.APIKey, cfg.MetricsAPIKey), gin.WrapH(promhttp.Handler()))
 
 	// Redirect root to monitoring dashboard (unless disabled)
 	if !disableUI {

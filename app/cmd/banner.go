@@ -73,7 +73,7 @@ func PrintStartupBanner(cfg StartupConfig) {
 	if cfg.UIEnabled {
 		fmt.Printf("  Monitoring   /monitoring\n")
 	}
-	fmt.Printf("  Metrics      /metrics\n")
+	fmt.Printf("  Metrics      /metrics (API key)\n")
 	fmt.Printf("  Swagger      /swagger\n")
 
 	// Watch mode

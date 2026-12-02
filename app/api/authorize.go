@@ -97,3 +97,20 @@ func AuthorizeRoles(adminKey, workerKey, clientKey string, requiredRoles ...APIK
 		c.Next()
 	}
 }
+
+// AuthorizeMetrics protects GET /metrics. The metrics name every queue and give its task
+// counts, wait and run times and workers: they are not public. The request must carry the
+// admin key or the metrics key (RUNQY_METRICS_API_KEY), which opens nothing else and is
+// the one to give to Prometheus. Worker and client keys are refused.
+func AuthorizeMetrics(adminKey, metricsKey string) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		provided := extractKey(c)
+		if provided == "" || !(keysMatch(provided, adminKey) || keysMatch(provided, metricsKey)) {
+			c.Header("WWW-Authenticate", `Bearer realm="runqy metrics"`)
+			c.AbortWithStatusJSON(http.StatusUnauthorized,
+				models.APIErrorResponse{Errors: []string{"access unauthorized"}})
+			return
+		}
+		c.Next()
+	}
+}
