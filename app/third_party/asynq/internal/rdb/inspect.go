@@ -1050,6 +1050,8 @@ else
 end
 redis.call("LPUSH", KEYS[2], ARGV[1])
 redis.call("HSET", KEYS[1], "state", "pending")
+-- runqy: a cancelled task that is run again is not cancelled anymore, whatever it ends as.
+redis.call("HDEL", KEYS[1], "cancelled_by", "cancelled_at_ms")
 return 1
 `)
 
@@ -1112,6 +1114,8 @@ local ids = redis.call("ZRANGE", KEYS[1], 0, -1)
 for _, id in ipairs(ids) do
 	redis.call("LPUSH", KEYS[2], id)
 	redis.call("HSET", ARGV[1] .. id, "state", "pending")
+	-- runqy: see runTaskCmd.
+	redis.call("HDEL", ARGV[1] .. id, "cancelled_by", "cancelled_at_ms")
 end
 redis.call("DEL", KEYS[1])
 return table.getn(ids)`)
@@ -2151,10 +2155,9 @@ if state == "pending" and since and since > 0 then
 	elseif since < 1e12 then
 		since_ms = since * 1000
 	end
-	local waited = tonumber(ARGV[3]) - since_ms
-	if waited > 0 then
-		redis.call("HINCRBY", KEYS[1], "pending_ms", string.format("%d", waited))
-	end
+	-- Recorded even when it is 0 (cancelled within the millisecond, or clocks a hair apart).
+	local waited = math.max(0, tonumber(ARGV[3]) - since_ms)
+	redis.call("HINCRBY", KEYS[1], "pending_ms", string.format("%d", waited))
 end
 redis.call("HDEL", KEYS[1], "pending_since")
 redis.call("HSET", KEYS[1],

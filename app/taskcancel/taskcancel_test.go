@@ -190,3 +190,47 @@ func TestCancelAll(t *testing.T) {
 		t.Fatalf("a scheduled task was touched: %s", e.state("later"))
 	}
 }
+
+// A cancelled task run again (dashboard "Run", one task or all archived ones) is an
+// ordinary task again: it must not read as cancelled if it is archived later, and it can
+// be cancelled anew.
+func TestRunAgainClearsCancellation(t *testing.T) {
+	e := newEnv(t)
+	e.enqueue("t-1")
+	e.enqueue("t-2")
+	for _, id := range []string{"t-1", "t-2"} {
+		if _, _, err := CancelByID(e.ctx, e.inspector, e.rdb, id, ByClient); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.inspector.RunTask(queue, "t-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.inspector.RunAllArchivedTasks(queue); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"t-1", "t-2"} {
+		if e.state(id) != "pending" {
+			t.Fatalf("%s: state %q, want pending", id, e.state(id))
+		}
+		for _, f := range []string{"cancelled_by", "cancelled_at_ms"} {
+			if ok, _ := e.rdb.HExists(e.ctx, key(id), f).Result(); ok {
+				t.Fatalf("%s: %s kept after the task was run again", id, f)
+			}
+		}
+	}
+	// What a worker archiving it after a failure leaves: archived, not cancelled.
+	tm, err := timings.Read(e.ctx, e.rdb, queue, "t-1", timings.StateArchived, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tm != nil && tm.CancelledBy != "" {
+		t.Fatalf("still reads as cancelled by %q", tm.CancelledBy)
+	}
+	if _, already, err := CancelByID(e.ctx, e.inspector, e.rdb, "t-1", ByAdmin); err != nil || already {
+		t.Fatalf("cancel after run: already=%v err=%v", already, err)
+	}
+	if who, _ := e.rdb.HGet(e.ctx, key("t-1"), "cancelled_by").Result(); who != ByAdmin {
+		t.Fatalf("cancelled_by = %q, want admin", who)
+	}
+}

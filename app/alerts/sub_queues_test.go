@@ -51,10 +51,10 @@ func TestRuleSubQueuesLimitTheLoad(t *testing.T) {
 // sub-queues it watches, and stays quiet without an estimate.
 func TestEstimatedWaitRule(t *testing.T) {
 	q := health.QueueHealth{
-		Name: "images", Workers: 1,
+		Name: "images", Workers: 1, Pending: 12,
 		BySub: map[string]health.SubQueueLoad{
-			"paid": {EstimatedWait: 30 * time.Second, HasEstimate: true},
-			"free": {EstimatedWait: 20 * time.Minute, HasEstimate: true},
+			"paid": {Pending: 2, EstimatedWait: 30 * time.Second, HasEstimate: true},
+			"free": {Pending: 10, EstimatedWait: 20 * time.Minute, HasEstimate: true},
 		},
 	}
 	r := queueworker.AlertRule{Type: queueworker.AlertEstimatedWait, MaxWait: "5m"}
@@ -72,6 +72,12 @@ func TestEstimatedWaitRule(t *testing.T) {
 	r.SubQueues = nil
 	if active, _, _ := checkRule(r, q); active {
 		t.Fatal("no estimate: must not fire")
+	}
+	// Nothing pending: busy workers make the estimate long, but no job is waiting.
+	q.Pending = 0
+	q.BySub = map[string]health.SubQueueLoad{"free": {EstimatedWait: 20 * time.Minute, HasEstimate: true}}
+	if active, _, _ := checkRule(r, q); active {
+		t.Fatal("empty queue: must not fire")
 	}
 	if err := (queueworker.AlertRule{Type: queueworker.AlertEstimatedWait}).Validate(); err == nil {
 		t.Fatal("max_wait is required")

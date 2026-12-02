@@ -95,6 +95,13 @@ func TestDecideEstimatedWait(t *testing.T) {
 	if got := decide(cfg(0, 3, []queueworker.ScaleTrigger{wait5m}, nil), snap(long)).provision; got != 0 {
 		t.Fatalf("limited to paid (1m): provision = %d, want 0", got)
 	}
+	// Nothing pending: busy workers make the estimate long, but no task is waiting.
+	empty := map[string]subQueueLoad{"free": {estimatedWait: 12 * time.Minute, hasEstimate: true}}
+	emptySnap := snap(empty)
+	emptySnap.pending = 0
+	if got := decide(asc, emptySnap).provision; got != 0 {
+		t.Fatalf("empty queue: provision = %d, want 0", got)
+	}
 	// Without an estimate the trigger stays quiet.
 	unknown := map[string]subQueueLoad{"free": {pending: 18}}
 	if got := decide(asc, snap(unknown)).provision; got != 0 {

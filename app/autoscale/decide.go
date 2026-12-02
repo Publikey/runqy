@@ -130,9 +130,12 @@ func decide(asc *queueworker.AutoscaleConfig, snap queueSnapshot) scalePlan {
 			}
 		case queueworker.TriggerEstimatedWait:
 			// Without an estimate (no worker yet, no run time recorded) the trigger stays
-			// quiet: no_workers covers a queue nobody serves.
+			// quiet: no_workers covers a queue nobody serves. Like latency it needs pending
+			// tasks: busy workers and an empty queue give a long estimate (the next task
+			// would wait for a slot) that must not rent a machine nobody waits for.
+			pending, _ := snap.load(t.SubQueues)
 			wait, known := snap.estimatedWait(t.SubQueues)
-			if d, err := time.ParseDuration(t.MaxWait); err == nil && known && wait > d {
+			if d, err := time.ParseDuration(t.MaxWait); err == nil && pending > 0 && known && wait > d {
 				desired = maxInt(desired, growth)
 			}
 		case queueworker.TriggerSchedule:
