@@ -340,3 +340,52 @@ func TestQueueTimingsEndpoint(t *testing.T) {
 		t.Fatalf("estimated wait reason %v", q["estimated_wait_reason"])
 	}
 }
+
+// The dashboard's archive action on a task that has not started is a cancellation: the
+// task says who cancelled it and is kept for its ttl. A running task cannot be cancelled.
+func TestDashboardCancel(t *testing.T) {
+	e := newLookupEnv(t)
+	ctx := context.Background()
+	e.router.HandleFunc("/api/queues/{qname}/pending_tasks/{task_id}:archive", newCancelTaskHandlerFunc(e.rdb, e.inspector)).Methods("POST")
+	e.router.HandleFunc("/api/queues/{qname}/pending_tasks:cancel_all", newCancelAllTasksHandlerFunc(e.rdb, e.inspector, "pending")).Methods("POST")
+	e.router.HandleFunc("/api/queues/{qname}/active_tasks/{task_id}:cancel", newRunningNotCancellableHandlerFunc()).Methods("POST")
+	post := func(url string) int {
+		rec := httptest.NewRecorder()
+		e.router.ServeHTTP(rec, httptest.NewRequest("POST", url, nil))
+		return rec.Code
+	}
+	e.enqueue(t, "video.high", "t-1")
+	e.enqueue(t, "video.high", "t-2")
+	e.enqueue(t, "video.high", "t-3")
+
+	if code := post("/api/queues/video.high/pending_tasks/t-1:archive"); code != http.StatusNoContent {
+		t.Fatalf("archive: status %d", code)
+	}
+	var got map[string]any
+	if code := e.get(t, "/api/tasks/t-1", &got); code != http.StatusOK {
+		t.Fatalf("status %d", code)
+	}
+	tm, _ := got["timings"].(map[string]any)
+	if got["state"] != "archived" || got["error_message"] != "cancelled by admin" || tm["cancelled_by"] != "admin" {
+		t.Fatalf("cancelled task: state %v, error %v, timings %v", got["state"], got["error_message"], tm)
+	}
+	if ttl, _ := e.rdb.TTL(ctx, "asynq:{video.high}:t:t-1").Result(); ttl <= 0 {
+		t.Fatalf("cancelled task has no expiry (ttl %v)", ttl)
+	}
+
+	if code := post("/api/queues/video.high/pending_tasks/t-1:archive"); code != http.StatusNoContent {
+		t.Fatalf("cancelling twice: status %d", code)
+	}
+	if code := post("/api/queues/video.high/pending_tasks/nope:archive"); code != http.StatusNotFound {
+		t.Fatalf("unknown task: status %d, want 404", code)
+	}
+	if code := post("/api/queues/video.high/active_tasks/t-2:cancel"); code != http.StatusConflict {
+		t.Fatalf("active cancel route: status %d, want 409", code)
+	}
+	if code := post("/api/queues/video.high/pending_tasks:cancel_all"); code != http.StatusOK {
+		t.Fatalf("cancel all: status %d", code)
+	}
+	if n, _ := e.rdb.LLen(ctx, "asynq:{video.high}:pending").Result(); n != 0 {
+		t.Fatalf("%d pending task(s) left after cancel all", n)
+	}
+}

@@ -74,7 +74,7 @@ func SetupCLIAPI(r *gin.Engine, inspector *asynq.Inspector, store *queueworker.S
 	api.GET("/queues/:queue/tasks", listTasksHandler(inspector))
 	api.GET("/queues/:queue/tasks/:task_id", getTaskHandler(inspector, estimator))
 	api.DELETE("/queues/:queue/tasks/:task_id", deleteTaskHandler(inspector))
-	api.POST("/tasks/:task_id/cancel", cancelTaskHandler(inspector))
+	api.POST("/tasks/:task_id/cancel", CancelTask(inspector))
 
 	// Additional endpoints for UI compatibility
 	api.GET("/queue_stats", queueStatsHandler(inspector))
@@ -369,19 +369,6 @@ func deleteTaskHandler(inspector *asynq.Inspector) gin.HandlerFunc {
 		}
 
 		c.JSON(http.StatusOK, gin.H{"message": "task deleted", "task_id": taskID})
-	}
-}
-
-func cancelTaskHandler(inspector *asynq.Inspector) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		taskID := c.Param("task_id")
-
-		if err := inspector.CancelProcessing(taskID); err != nil {
-			c.JSON(http.StatusInternalServerError, models.APIErrorResponse{Errors: []string{err.Error()}})
-			return
-		}
-
-		c.JSON(http.StatusOK, gin.H{"message": "task cancelled", "task_id": taskID})
 	}
 }
 

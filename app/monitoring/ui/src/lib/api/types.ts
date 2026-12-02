@@ -527,6 +527,9 @@ export interface TaskTimings {
 	/** Attempts that ended, oldest first (first 20; single task only). */
 	attempts?: TaskAttempt[];
 	attempts_count?: number;
+	/** Set on a task cancelled before it ran (it is archived): who cancelled it, and when. */
+	cancelled_by?: 'client' | 'admin';
+	cancelled_at?: string;
 }
 
 export interface TaskAttempt {

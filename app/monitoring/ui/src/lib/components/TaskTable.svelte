@@ -2,7 +2,7 @@
 	import type { Task, TaskState, TaskTimings } from '$lib/api/types';
 	import { base } from '$app/paths';
 	import { formatRelativeTime, formatSeconds, truncateId } from '$lib/utils/format';
-	import { Search, Copy, X, Play, Archive, Trash2, Inbox, ChevronRight } from '@lucide/svelte';
+	import { Search, Copy, X, Play, Trash2, Inbox, ChevronRight } from '@lucide/svelte';
 	import { Badge, IconButton, EmptyState, Shimmer, KeyValue } from '$lib/components/ui';
 	import JsonViewer from './JsonViewer.svelte';
 
@@ -49,9 +49,9 @@
 	let someSelected = $derived(filteredTasks.some((t) => selectedIds.has(t.id)));
 
 	// Determine which actions are available based on taskState
-	let canCancel = $derived(taskState === 'active');
+	// Only a task that has not started can be cancelled: workers do not interrupt tasks.
+	let canCancel = $derived(taskState === 'pending' || taskState === 'scheduled' || taskState === 'retry');
 	let canRun = $derived(taskState === 'scheduled' || taskState === 'retry' || taskState === 'archived');
-	let canArchive = $derived(taskState === 'pending' || taskState === 'scheduled' || taskState === 'retry');
 	let canDelete = $derived(taskState !== 'active');
 
 	// Timings come with the cross-queue list only: the column shows when a task has some.
@@ -281,9 +281,6 @@
 							{/if}
 							<td>
 								<div class="flex items-center justify-end gap-1">
-									{#if canCancel}
-										<IconButton icon={X} label="Cancel" onclick={() => handleAction('cancel', task.id)} />
-									{/if}
 									{#if canRun}
 										<IconButton
 											icon={Play}
@@ -292,12 +289,12 @@
 											onclick={() => handleAction('run', task.id)}
 										/>
 									{/if}
-									{#if canArchive}
+									{#if canCancel}
 										<IconButton
-											icon={Archive}
-											label="Archive"
+											icon={X}
+											label="Cancel: archive it without running it"
 											danger
-											onclick={() => handleAction('archive', task.id)}
+											onclick={() => handleAction('cancel', task.id)}
 										/>
 									{/if}
 									{#if canDelete}

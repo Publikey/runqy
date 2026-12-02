@@ -248,10 +248,18 @@ func (c *APIClient) GetTask(queueName, taskID string) (*TaskInfo, error) {
 	return &info, nil
 }
 
-// CancelTask cancels a task
-func (c *APIClient) CancelTask(taskID string) error {
-	_, err := c.POST("/api/tasks/"+taskID+"/cancel", nil)
-	return err
+// CancelTask cancels a task that has not started. It reports whether the task had
+// already been cancelled.
+func (c *APIClient) CancelTask(taskID string) (already bool, err error) {
+	data, err := c.POST("/api/tasks/"+taskID+"/cancel", nil)
+	if err != nil {
+		return false, err
+	}
+	var resp struct {
+		AlreadyCancelled bool `json:"already_cancelled"`
+	}
+	_ = json.Unmarshal(data, &resp)
+	return resp.AlreadyCancelled, nil
 }
 
 // DeleteTask deletes a task

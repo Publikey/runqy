@@ -733,6 +733,48 @@ func (i *Inspector) ArchiveTask(queue, id string) error {
 	return nil
 }
 
+// Errors returned by CancelTask.
+var (
+	// ErrTaskRunning: a worker is running the task (or just picked it). runqy workers
+	// cannot interrupt a task.
+	ErrTaskRunning = errors.New("task is running and cannot be cancelled")
+	// ErrTaskFinished: the task is completed, or archived after failing.
+	ErrTaskFinished = errors.New("task is already finished")
+	// ErrTaskNotCancellable: the task is in a state that cannot be cancelled.
+	ErrTaskNotCancellable = errors.New("task cannot be cancelled in its current state")
+)
+
+// CancelTask cancels a task that has not started (pending, scheduled or retry): it is
+// archived with reason as its last error and marked as cancelled by `by`, and kept for
+// its ttl_archived (defaultTTL when it carries none), so that it can still be read.
+//
+// It returns already = true when the task had been cancelled before (nothing changes),
+// and ErrTaskNotFound, ErrTaskRunning, ErrTaskFinished or ErrTaskNotCancellable when it
+// cannot be cancelled. nowMs is the current time on the Redis clock.
+func (i *Inspector) CancelTask(queue, id, by, reason string, nowMs int64, defaultTTL time.Duration) (already bool, ttl time.Duration, err error) {
+	if err := base.ValidateQueueName(queue); err != nil {
+		return false, 0, fmt.Errorf("asynq: %v", err)
+	}
+	res, ttl, err := i.rdb.CancelTask(queue, id, by, reason, nowMs, defaultTTL)
+	if err != nil {
+		return false, 0, fmt.Errorf("asynq: %v", err)
+	}
+	switch res {
+	case rdb.CancelDone:
+		return false, ttl, nil
+	case rdb.CancelAlready:
+		return true, 0, nil
+	case rdb.CancelNotFound:
+		return false, 0, fmt.Errorf("asynq: %w", ErrTaskNotFound)
+	case rdb.CancelRunning:
+		return false, 0, fmt.Errorf("asynq: %w", ErrTaskRunning)
+	case rdb.CancelFinished:
+		return false, 0, fmt.Errorf("asynq: %w", ErrTaskFinished)
+	default:
+		return false, 0, fmt.Errorf("asynq: %w", ErrTaskNotCancellable)
+	}
+}
+
 // CancelProcessing sends a signal to cancel processing of the task
 // given a task id. CancelProcessing is best-effort, which means that it does not
 // guarantee that the task with the given id will be canceled. The return

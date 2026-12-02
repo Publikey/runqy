@@ -210,6 +210,20 @@ Requires a runqy-worker release that records run times; older workers only allow
 - All timestamps are taken on the Redis server's clock, by the server and the workers alike, so durations do not depend on the clocks of the hosts.
 - A value that was not recorded is left out: tasks enqueued before this version have no `enqueued_at`, and everything from the start of the task on needs a runqy-worker release that records it. Timings are kept as long as the task itself (`ttl_completed` / `ttl_archived`), and not at all for queues with `redis_storage: false`.
 
+### Cancelling a task
+
+A task that has not started can be cancelled, with the client or the admin key:
+
+```bash
+curl -X POST localhost:3000/queue/<task-id>/cancel -H "Authorization: Bearer <api-key>"
+```
+
+- The task is **not deleted**: it is archived with `cancelled by client` (or `admin`) as its last error, and kept for its `ttl_archived`. `GET /queue/{id}` still answers, with `state: "archived"` and `timings.cancelled_by`, so whoever enqueued it can see why it never ran.
+- Works on `pending`, `scheduled` and `retry` tasks. Cancelling an already cancelled task succeeds and changes nothing.
+- A **running task cannot be cancelled** (`409`): workers do not interrupt tasks. It ends on its own or at its `active_timeout`. A completed or failed task cannot either (`409`).
+- Also available as `runqy task cancel <task_id>`, in the dashboard (Cancel on a task that has not started, Cancel Selected / Cancel All on a queue) and in the Python SDK (`client.cancel(task_id)`).
+- Deleting (`runqy task delete`, `DELETE /api/queues/{queue}/tasks/{id}`, admin only) remains the way to erase a task and its result without a trace.
+
 ### Queue timings
 
 Per sub-queue, the dashboard queue page and `GET /monitoring/api/queue_timings` show what recent tasks went through and what a new one should expect:

@@ -12,6 +12,7 @@ import (
 	"github.com/Publikey/runqy/eta"
 	"github.com/Publikey/runqy/models"
 	queueworker "github.com/Publikey/runqy/queues"
+	"github.com/Publikey/runqy/taskcancel"
 	"github.com/Publikey/runqy/third_party/asynq"
 	"github.com/Publikey/runqy/timings"
 	"github.com/spf13/cobra"
@@ -80,7 +81,7 @@ var taskGetCmd = &cobra.Command{
 // taskCancelCmd cancels a task
 var taskCancelCmd = &cobra.Command{
 	Use:   "cancel <task_id>",
-	Short: "Cancel a running task",
+	Short: "Cancel a task that has not started",
 	Args:  cobra.ExactArgs(1),
 	RunE:  runTaskCancel,
 }
@@ -431,29 +432,38 @@ func runTaskCancel(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	taskID := args[0]
+	report := func(already bool) {
+		if already {
+			fmt.Printf("Task '%s' was already cancelled.\n", taskID)
+			return
+		}
+		fmt.Printf("Task '%s' cancelled: it is archived and will not run.\n", taskID)
+	}
 
 	// Remote mode: use API client
 	if IsRemoteMode() {
-		apiClient := NewAPIClient()
-		if err := apiClient.CancelTask(taskID); err != nil {
+		already, err := NewAPIClient().CancelTask(taskID)
+		if err != nil {
 			return err
 		}
-		fmt.Printf("Task '%s' cancelled.\n", taskID)
+		report(already)
 		return nil
 	}
 
 	// Local mode: direct Redis access
-	inspector, err := getInspector()
+	redisAddr, err := models.BuildRedisConns(GetConfig())
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to connect to Redis: %w", err)
 	}
+	defer redisAddr.RDB.Close()
+	inspector := asynq.NewInspector(redisAddr.AsynqOpt)
 	defer inspector.Close()
 
-	if err := inspector.CancelProcessing(taskID); err != nil {
+	_, already, err := taskcancel.CancelByID(context.Background(), inspector, redisAddr.RDB, taskID, taskcancel.ByAdmin)
+	if err != nil {
 		return fmt.Errorf("failed to cancel task: %w", err)
 	}
-
-	fmt.Printf("Task '%s' cancelled.\n", taskID)
+	report(already)
 	return nil
 }
 
@@ -607,7 +617,12 @@ func printTimings(t *timings.Timings) {
 		at("First start", t.FirstStartedAt)
 	}
 	at("Started", t.StartedAt)
-	at("Finished", t.FinishedAt)
+	if t.CancelledBy != "" {
+		at("Cancelled", t.CancelledAt)
+		fmt.Printf("%-12s %s\n", "  by:", t.CancelledBy)
+	} else {
+		at("Finished", t.FinishedAt)
+	}
 	dur("Pending", t.PendingSeconds)
 	if t.EstimatedWaitSeconds != nil {
 		dur("  estimated", t.EstimatedWaitSeconds)

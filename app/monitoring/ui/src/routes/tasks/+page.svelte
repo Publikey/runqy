@@ -4,7 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { base } from '$app/paths';
 	import type { ListableTaskState, TaskDetail } from '$lib/api/types';
-	import { listAllTasks, cancelTask, runTask, archiveTask, deleteTask } from '$lib/api/client';
+	import { listAllTasks, cancelTask, runTask, deleteTask } from '$lib/api/client';
 	import { queuesStore } from '$lib/stores/queues';
 	import { settings } from '$lib/stores/settings';
 	import { toaster } from '$lib/stores/toaster';
@@ -131,16 +131,12 @@
 		try {
 			switch (action) {
 				case 'cancel':
-					await cancelTask(task.queue, task.id);
-					toaster.success({ title: 'Cancel requested', description: task.id });
+					await cancelTask(task.queue, task.id, activeState);
+					toaster.success({ title: 'Task cancelled', description: `${task.id} is archived and will not run.` });
 					break;
 				case 'run':
 					await runTask(task.queue, task.id);
 					toaster.success({ title: 'Task queued to run', description: task.id });
-					break;
-				case 'archive':
-					await archiveTask(task.queue, task.id, activeState);
-					toaster.success({ title: 'Task archived', description: task.id });
 					break;
 				case 'delete':
 					await deleteTask(task.queue, task.id, activeState);

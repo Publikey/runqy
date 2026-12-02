@@ -13,13 +13,12 @@
 		deleteTask,
 		cancelTask,
 		runTask,
-		archiveTask,
 		deleteAllTasks,
-		archiveAllTasks,
+		cancelAllTasks,
 		runAllRetryTasks,
 		runAllArchivedTasks,
 		batchDeleteTasks,
-		batchArchiveTasks,
+		batchCancelTasks,
 		batchRunTasks
 	} from '$lib/api/client';
 	import { settings } from '$lib/stores/settings';
@@ -36,7 +35,7 @@
 	import { queueStatus, workerState, workerStatus, instanceStatus, countClass } from '$lib/utils/status';
 	import { autoscaleStore } from '$lib/stores/autoscale';
 	import { describeInstance, describeTrigger, formatUntil, isActiveInstance } from '$lib/utils/autoscale';
-	import { Play, Pause, Archive, Trash2, ChevronLeft, ChevronRight, TriangleAlert } from '@lucide/svelte';
+	import { Play, Pause, X, Trash2, ChevronLeft, ChevronRight, TriangleAlert } from '@lucide/svelte';
 
 	let qname = $derived(decodeURIComponent($page.params.qname ?? ''));
 
@@ -91,7 +90,7 @@
 	);
 
 	let canBulkRun = $derived(activeTab === 'retry' || activeTab === 'archived');
-	let canBulkArchive = $derived(activeTab === 'pending' || activeTab === 'retry');
+	let canBulkCancel = $derived(activeTab === 'pending' || activeTab === 'retry');
 	let canBulkDelete = $derived(activeTab !== 'active');
 
 	async function loadQueueInfo() {
@@ -301,13 +300,10 @@
 		try {
 			switch (action) {
 				case 'cancel':
-					await cancelTask(qname, taskId);
+					await cancelTask(qname, taskId, activeTab);
 					break;
 				case 'run':
 					await runTask(qname, taskId);
-					break;
-				case 'archive':
-					await archiveTask(qname, taskId, activeTab);
 					break;
 				case 'delete':
 					await deleteTask(qname, taskId, activeTab);
@@ -340,15 +336,15 @@
 		};
 	}
 
-	async function handleBulkArchive() {
+	async function handleBulkCancel() {
 		if (selectedIds.size === 0) return;
 		try {
-			await batchArchiveTasks(qname, Array.from(selectedIds), activeTab);
+			await batchCancelTasks(qname, Array.from(selectedIds), activeTab);
 			selectedIds = new Set();
 			await loadTasks();
 			await loadData();
 		} catch (e) {
-			console.error('Failed to archive tasks:', e);
+			console.error('Failed to cancel tasks:', e);
 		}
 	}
 
@@ -382,13 +378,13 @@
 		};
 	}
 
-	async function handleArchiveAll() {
+	async function handleCancelAll() {
 		try {
-			await archiveAllTasks(qname, activeTab);
+			await cancelAllTasks(qname, activeTab);
 			await loadTasks();
 			await loadData();
 		} catch (e) {
-			console.error('Failed to archive all tasks:', e);
+			console.error('Failed to cancel all tasks:', e);
 		}
 	}
 
@@ -632,14 +628,15 @@
 						</Button>
 					{/if}
 
-					{#if canBulkArchive}
+					{#if canBulkCancel}
 						<Button
 							size="sm"
 							variant="ghost"
-							icon={Archive}
-							onclick={selectedIds.size > 0 ? handleBulkArchive : handleArchiveAll}
+							icon={X}
+							title="Archive without running. Tasks a worker has already picked keep running."
+							onclick={selectedIds.size > 0 ? handleBulkCancel : handleCancelAll}
 						>
-							{selectedIds.size > 0 ? 'Archive Selected' : 'Archive All'}
+							{selectedIds.size > 0 ? 'Cancel Selected' : 'Cancel All'}
 						</Button>
 					{/if}
 

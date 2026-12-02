@@ -11,7 +11,6 @@
 		TaskNotFoundError,
 		cancelTask,
 		runTask,
-		archiveTask,
 		deleteTask
 	} from '$lib/api/client';
 	import { toaster } from '$lib/stores/toaster';
@@ -43,7 +42,6 @@
 		RotateCw,
 		X,
 		Play,
-		Archive,
 		Trash2,
 		SearchX,
 		Copy
@@ -131,23 +129,19 @@
 
 	onDestroy(stopTimer);
 
-	async function act(action: 'cancel' | 'run' | 'archive' | 'delete') {
+	async function act(action: 'cancel' | 'run' | 'delete') {
 		if (!task) return;
 		const { queue, id, state } = task;
 		busy = action;
 		try {
 			switch (action) {
 				case 'cancel':
-					await cancelTask(queue, id);
-					toaster.success({ title: 'Cancel requested', description: 'The worker stops the task if it supports cancellation.' });
+					await cancelTask(queue, id, state);
+					toaster.success({ title: 'Task cancelled', description: 'It is archived and will not run.' });
 					break;
 				case 'run':
 					await runTask(queue, id);
 					toaster.success({ title: 'Task moved to pending', description: 'It runs as soon as a worker picks it up.' });
-					break;
-				case 'archive':
-					await archiveTask(queue, id, state);
-					toaster.success({ title: 'Task archived' });
 					break;
 				case 'delete':
 					await deleteTask(queue, id, state);
@@ -165,9 +159,9 @@
 	}
 
 	// Actions offered per state, matching the per-queue endpoints.
-	let canCancel = $derived(task?.state === 'active');
+	// Only a task that has not started can be cancelled: workers do not interrupt tasks.
+	let canCancel = $derived(task?.state === 'pending' || task?.state === 'scheduled' || task?.state === 'retry');
 	let canRun = $derived(task?.state === 'scheduled' || task?.state === 'retry' || task?.state === 'archived');
-	let canArchive = $derived(task?.state === 'pending' || task?.state === 'scheduled' || task?.state === 'retry');
 	let canDelete = $derived(!!task && task.state !== 'active');
 
 	// ---- Timeline ----
@@ -209,7 +203,8 @@
 		steps.push({
 			key: 'active',
 			label: 'Active',
-			status: s === 'scheduled' ? 'upcoming' : st('active'),
+			// A task cancelled before it ran never went through this step.
+			status: s === 'scheduled' || (t.timings?.cancelled_by && !t.timings.first_started_at) ? 'upcoming' : st('active'),
 			tone: 'accent',
 			time: t.worker?.started ?? t.timings?.started_at,
 			timeLabel: 'Started',
@@ -229,7 +224,19 @@
 		if (s === 'completed') {
 			steps.push({ key: 'final', label: 'Completed', status: 'current', tone: 'success', time: t.completed_at, timeLabel: 'At' });
 		} else if (s === 'archived') {
-			steps.push({ key: 'final', label: 'Archived', status: 'current', tone: 'danger', time: t.last_failed_at, timeLabel: 'Failed' });
+			if (t.timings?.cancelled_by) {
+				steps.push({
+					key: 'final',
+					label: 'Cancelled',
+					status: 'current',
+					tone: 'warning',
+					time: t.timings.cancelled_at ?? t.last_failed_at,
+					timeLabel: 'At',
+					note: `by ${t.timings.cancelled_by}`
+				});
+			} else {
+				steps.push({ key: 'final', label: 'Archived', status: 'current', tone: 'danger', time: t.last_failed_at, timeLabel: 'Failed' });
+			}
 		} else {
 			steps.push({ key: 'final', label: 'Completed / Archived', status: 'upcoming', tone: 'neutral' });
 		}
@@ -304,7 +311,7 @@
 		if (step.status === 'upcoming') return Circle;
 		if (step.key === 'retry') return RotateCw;
 		if (step.key === 'scheduled') return Clock;
-		if (step.key === 'final') return step.tone === 'danger' ? X : Check;
+		if (step.key === 'final') return step.tone === 'success' ? Check : X;
 		return CircleDot;
 	}
 
@@ -432,14 +439,17 @@
 		{#snippet actions()}
 			{#if task}
 				<Button variant="ghost" size="sm" icon={Copy} onclick={copyId}>Copy ID</Button>
-				{#if canCancel}
-					<Button variant="secondary" icon={X} loading={busy === 'cancel'} onclick={() => act('cancel')}>Cancel</Button>
-				{/if}
 				{#if canRun}
 					<Button variant="secondary" icon={Play} loading={busy === 'run'} onclick={() => act('run')}>Run now</Button>
 				{/if}
-				{#if canArchive}
-					<Button variant="ghost" icon={Archive} loading={busy === 'archive'} onclick={() => act('archive')}>Archive</Button>
+				{#if canCancel}
+					<Button
+						variant="ghost"
+						icon={X}
+						title="Archive the task without running it. It stays readable until its TTL."
+						loading={busy === 'cancel'}
+						onclick={() => act('cancel')}>Cancel</Button
+					>
 				{/if}
 				{#if canDelete}
 					<Button variant="ghost" icon={Trash2} class="rq-btn-danger-hover" loading={busy === 'delete'} onclick={() => (confirmDelete = true)}>
@@ -514,7 +524,14 @@
 			{/if}
 		</Panel>
 
-		{#if t.error_message}
+		{#if t.timings?.cancelled_by && t.state === 'archived'}
+			<Callout tone="warning" title="Cancelled before it ran">
+				<p>
+					Cancelled by {t.timings.cancelled_by === 'client' ? 'a client (API key)' : 'an admin (admin key, CLI or dashboard)'}
+					{#if t.timings.cancelled_at}{fmtTime(t.timings.cancelled_at)}{/if}. It was archived without running and is kept until its TTL.
+				</p>
+			</Callout>
+		{:else if t.error_message}
 			<Callout tone="danger" title={t.state === 'archived' ? 'Failed' : 'Last error'}>
 				<p class="whitespace-pre-wrap">{t.error_message}</p>
 				{#if t.last_failed_at}

@@ -211,17 +211,21 @@ func muxRouter(opts Options, rc redis.UniversalClient, inspector *asynq.Inspecto
 
 	// Task endpoints.
 	api.HandleFunc("/queues/{qname}/active_tasks", newListActiveTasksHandlerFunc(rc, inspector, payloadFmt)).Methods("GET")
-	api.HandleFunc("/queues/{qname}/active_tasks/{task_id}:cancel", newCancelActiveTaskHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/active_tasks:cancel_all", newCancelAllActiveTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/active_tasks:batch_cancel", newBatchCancelActiveTasksHandlerFunc(inspector)).Methods("POST")
+	api.HandleFunc("/queues/{qname}/active_tasks/{task_id}:cancel", newRunningNotCancellableHandlerFunc()).Methods("POST")
+	api.HandleFunc("/queues/{qname}/active_tasks:cancel_all", newRunningNotCancellableHandlerFunc()).Methods("POST")
+	api.HandleFunc("/queues/{qname}/active_tasks:batch_cancel", newRunningNotCancellableHandlerFunc()).Methods("POST")
 
 	api.HandleFunc("/queues/{qname}/pending_tasks", newListPendingTasksHandlerFunc(rc, inspector, payloadFmt)).Methods("GET")
 	api.HandleFunc("/queues/{qname}/pending_tasks/{task_id}", newDeleteTaskHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/pending_tasks:delete_all", newDeleteAllPendingTasksHandlerFunc(inspector)).Methods("DELETE")
 	api.HandleFunc("/queues/{qname}/pending_tasks:batch_delete", newBatchDeleteTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/pending_tasks/{task_id}:archive", newArchiveTaskHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/pending_tasks:archive_all", newArchiveAllPendingTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/pending_tasks:batch_archive", newBatchArchiveTasksHandlerFunc(inspector)).Methods("POST")
+	// Cancel a task that has not started: archived as cancelled, kept for its ttl_archived.
+	// ":archive" is the name these routes had when they archived without a reason.
+	for _, action := range []string{"archive", "cancel"} {
+		api.HandleFunc("/queues/{qname}/pending_tasks/{task_id}:"+action, newCancelTaskHandlerFunc(rc, inspector)).Methods("POST")
+		api.HandleFunc("/queues/{qname}/pending_tasks:"+action+"_all", newCancelAllTasksHandlerFunc(rc, inspector, "pending")).Methods("POST")
+		api.HandleFunc("/queues/{qname}/pending_tasks:batch_"+action, newBatchCancelTasksHandlerFunc(rc, inspector)).Methods("POST")
+	}
 
 	api.HandleFunc("/queues/{qname}/scheduled_tasks", newListScheduledTasksHandlerFunc(rc, inspector, payloadFmt)).Methods("GET")
 	api.HandleFunc("/queues/{qname}/scheduled_tasks/{task_id}", newDeleteTaskHandlerFunc(inspector)).Methods("DELETE")
@@ -230,9 +234,13 @@ func muxRouter(opts Options, rc redis.UniversalClient, inspector *asynq.Inspecto
 	api.HandleFunc("/queues/{qname}/scheduled_tasks/{task_id}:run", newRunTaskHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}/scheduled_tasks:run_all", newRunAllScheduledTasksHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}/scheduled_tasks:batch_run", newBatchRunTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/scheduled_tasks/{task_id}:archive", newArchiveTaskHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/scheduled_tasks:archive_all", newArchiveAllScheduledTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/scheduled_tasks:batch_archive", newBatchArchiveTasksHandlerFunc(inspector)).Methods("POST")
+	// Cancel a task that has not started: archived as cancelled, kept for its ttl_archived.
+	// ":archive" is the name these routes had when they archived without a reason.
+	for _, action := range []string{"archive", "cancel"} {
+		api.HandleFunc("/queues/{qname}/scheduled_tasks/{task_id}:"+action, newCancelTaskHandlerFunc(rc, inspector)).Methods("POST")
+		api.HandleFunc("/queues/{qname}/scheduled_tasks:"+action+"_all", newCancelAllTasksHandlerFunc(rc, inspector, "scheduled")).Methods("POST")
+		api.HandleFunc("/queues/{qname}/scheduled_tasks:batch_"+action, newBatchCancelTasksHandlerFunc(rc, inspector)).Methods("POST")
+	}
 
 	api.HandleFunc("/queues/{qname}/retry_tasks", newListRetryTasksHandlerFunc(rc, inspector, payloadFmt)).Methods("GET")
 	api.HandleFunc("/queues/{qname}/retry_tasks/{task_id}", newDeleteTaskHandlerFunc(inspector)).Methods("DELETE")
@@ -241,9 +249,13 @@ func muxRouter(opts Options, rc redis.UniversalClient, inspector *asynq.Inspecto
 	api.HandleFunc("/queues/{qname}/retry_tasks/{task_id}:run", newRunTaskHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}/retry_tasks:run_all", newRunAllRetryTasksHandlerFunc(inspector)).Methods("POST")
 	api.HandleFunc("/queues/{qname}/retry_tasks:batch_run", newBatchRunTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/retry_tasks/{task_id}:archive", newArchiveTaskHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/retry_tasks:archive_all", newArchiveAllRetryTasksHandlerFunc(inspector)).Methods("POST")
-	api.HandleFunc("/queues/{qname}/retry_tasks:batch_archive", newBatchArchiveTasksHandlerFunc(inspector)).Methods("POST")
+	// Cancel a task that has not started: archived as cancelled, kept for its ttl_archived.
+	// ":archive" is the name these routes had when they archived without a reason.
+	for _, action := range []string{"archive", "cancel"} {
+		api.HandleFunc("/queues/{qname}/retry_tasks/{task_id}:"+action, newCancelTaskHandlerFunc(rc, inspector)).Methods("POST")
+		api.HandleFunc("/queues/{qname}/retry_tasks:"+action+"_all", newCancelAllTasksHandlerFunc(rc, inspector, "retry")).Methods("POST")
+		api.HandleFunc("/queues/{qname}/retry_tasks:batch_"+action, newBatchCancelTasksHandlerFunc(rc, inspector)).Methods("POST")
+	}
 
 	api.HandleFunc("/queues/{qname}/archived_tasks", newListArchivedTasksHandlerFunc(rc, inspector, payloadFmt)).Methods("GET")
 	api.HandleFunc("/queues/{qname}/archived_tasks/{task_id}", newDeleteTaskHandlerFunc(inspector)).Methods("DELETE")

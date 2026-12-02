@@ -61,6 +61,10 @@ type Timings struct {
 	// AttemptsCount counts them all). Not filled in task lists.
 	Attempts      []Attempt `json:"attempts,omitempty"`
 	AttemptsCount int       `json:"attempts_count,omitempty"`
+	// CancelledBy is set on a task that was cancelled before it ran ("client" or "admin"),
+	// with CancelledAt. Such a task is archived; FinishedAt is the same moment.
+	CancelledBy string     `json:"cancelled_by,omitempty"`
+	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
 }
 
 // Attempt is one run of the task by a worker.
@@ -81,6 +85,7 @@ var (
 		EnqueuedAtField, "first_started_at_ms", "started_at_ms", "finished_at_ms",
 		"pending_ms", "run_ms", "last_run_ms", "pending_since",
 		"estimated_wait_ms", "worker", "attempts_n",
+		"cancelled_by", "cancelled_at_ms",
 	}
 	Fields = append(append([]string(nil), ListFields...), "attempts")
 )
@@ -183,6 +188,11 @@ func Compute(fields map[string]string, state string, now time.Time) *Timings {
 	if n, ok := num("attempts_n"); ok {
 		t.AttemptsCount = int(n)
 	}
+	// A cancelled task run again from the dashboard is not cancelled anymore.
+	if state == StateArchived && fields["cancelled_by"] != "" {
+		t.CancelledBy = fields["cancelled_by"]
+		t.CancelledAt = at("cancelled_at_ms")
+	}
 	if raw := fields["attempts"]; raw != "" {
 		var stored []struct {
 			StartedMs int64  `json:"started_at_ms"`
@@ -205,7 +215,7 @@ func Compute(fields map[string]string, state string, now time.Time) *Timings {
 
 	if t.EnqueuedAt == nil && t.FirstStartedAt == nil && t.StartedAt == nil && t.FinishedAt == nil &&
 		t.PendingSeconds == nil && t.RunSeconds == nil && t.TotalSeconds == nil &&
-		t.EstimatedWaitSeconds == nil && t.Worker == "" && len(t.Attempts) == 0 {
+		t.EstimatedWaitSeconds == nil && t.Worker == "" && len(t.Attempts) == 0 && t.CancelledBy == "" {
 		return nil
 	}
 	return t

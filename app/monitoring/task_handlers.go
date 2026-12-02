@@ -86,80 +86,10 @@ func newListActiveTasksHandlerFunc(rc redis.UniversalClient, inspector *asynq.In
 	}
 }
 
-func newCancelActiveTaskHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		id := mux.Vars(r)["task_id"]
-		if err := inspector.CancelProcessing(id); err != nil {
-			writeJSONError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}
-}
 
-func newCancelAllActiveTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		const batchSize = 100
-		page := 1
-		qname := mux.Vars(r)["qname"]
-		for {
-			tasks, err := inspector.ListActiveTasks(qname, asynq.Page(page), asynq.PageSize(batchSize))
-			if err != nil {
-				writeJSONError(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			for _, t := range tasks {
-				if err := inspector.CancelProcessing(t.ID); err != nil {
-					writeJSONError(w, err.Error(), http.StatusInternalServerError)
-					return
-				}
-			}
-			if len(tasks) < batchSize {
-				break
-			}
-			page++
-		}
-		w.WriteHeader(http.StatusNoContent)
-	}
-}
 
-type batchCancelTasksRequest struct {
-	TaskIDs []string `json:"task_ids"`
-}
 
-type batchCancelTasksResponse struct {
-	CanceledIDs []string `json:"canceled_ids"`
-	ErrorIDs    []string `json:"error_ids"`
-}
 
-func newBatchCancelActiveTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
-
-		var req batchCancelTasksRequest
-		if err := dec.Decode(&req); err != nil {
-			writeJSONError(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-
-		resp := batchCancelTasksResponse{
-			// avoid null in the json response
-			CanceledIDs: make([]string, 0),
-			ErrorIDs:    make([]string, 0),
-		}
-		for _, id := range req.TaskIDs {
-			if err := inspector.CancelProcessing(id); err != nil {
-				log.Printf("error: could not send cancelation signal to task %s", id)
-				resp.ErrorIDs = append(resp.ErrorIDs, id)
-			} else {
-				resp.CanceledIDs = append(resp.CanceledIDs, id)
-			}
-		}
-		writeResponseJSON(w, resp)
-	}
-}
 
 func newListPendingTasksHandlerFunc(rc redis.UniversalClient, inspector *asynq.Inspector, pf PayloadFormatter) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -539,17 +469,6 @@ func writeResponseJSON(w http.ResponseWriter, resp interface{}) {
 	}
 }
 
-func newArchiveAllPendingTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		qname := mux.Vars(r)["qname"]
-		n, err := inspector.ArchiveAllPendingTasks(qname)
-		if err != nil {
-			writeJSONError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeResponseJSON(w, archiveAllTasksResponse{n})
-	}
-}
 
 func newArchiveAllAggregatingTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -564,29 +483,7 @@ func newArchiveAllAggregatingTasksHandlerFunc(inspector *asynq.Inspector) http.H
 	}
 }
 
-func newArchiveAllScheduledTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		qname := mux.Vars(r)["qname"]
-		n, err := inspector.ArchiveAllScheduledTasks(qname)
-		if err != nil {
-			writeJSONError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeResponseJSON(w, archiveAllTasksResponse{n})
-	}
-}
 
-func newArchiveAllRetryTasksHandlerFunc(inspector *asynq.Inspector) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		qname := mux.Vars(r)["qname"]
-		n, err := inspector.ArchiveAllRetryTasks(qname)
-		if err != nil {
-			writeJSONError(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeResponseJSON(w, archiveAllTasksResponse{n})
-	}
-}
 
 // request body used for all batch delete tasks endpoints.
 type batchDeleteTasksRequest struct {
